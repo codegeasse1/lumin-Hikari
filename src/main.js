@@ -6,12 +6,53 @@ const dataDir = () => app.getPath('userData');
 const storeFile = () => path.join(dataDir(), 'store.json');
 const DEFAULT = { addons: [], scrapers: [], nuvio: [], cs3: [], settings: { tmdbKey: '', hkAuto: true } };
 let store = DEFAULT;
-const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(), 'utf8')); store = { ...DEFAULT, ...saved, settings: { ...DEFAULT.settings, ...(saved.settings || {}) } }; } catch { store = { ...DEFAULT, settings: { ...DEFAULT.settings } }; } for (const k of ['addons', 'scrapers', 'nuvio', 'cs3']) if (!Array.isArray(store[k])) store[k] = []; };
+const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(), 'utf8')); store = { ...DEFAULT, ...saved, settings: { ...DEFAULT.settings, ...(saved.settings || {}) } }; } catch { store = { ...DEFAULT, settings: { ...DEFAULT.settings } }; } for (const k of ['addons', 'scrapers', 'nuvio', 'cs3']) if (!Array.isArray(store[k])) store[k] = [];
+  // Reconcile: files downloaded earlier count as installed even if the flag was lost.
+  try { for (const r of store.cs3 || []) for (const p of r.plugins || []) { if (!p.installed && fs.existsSync(path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`))) p.installed = true; } } catch {}
+  try { for (const r of store.hikari || []) for (const p of r.plugins || []) { if (!p.installed && fs.existsSync(path.join(dataDir(), 'hikari', String(p.name).replace(/[^\w.-]+/g, '_') + '.jar'))) p.installed = true; } } catch {}
+};
 const save = () => fs.writeFileSync(storeFile(), JSON.stringify(store, null, 2));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 const TMDB_DEFAULT_KEY = '8265bd1679663a7ea12ac168da252d2c8';
 const tmdbKey = () => store.settings.tmdbKey || TMDB_DEFAULT_KEY;
 const tmdbImg = (p, size) => p ? `https://image.tmdb.org/t/p/${size || 'w500'}${p}` : '';
+
+// ---- Zero-setup runtimes: bundled JRE + prebuilt engines (no JDK, no paths) ----
+const exeName = process.platform === 'win32' ? 'java.exe' : 'java';
+const unpacked = (p) => String(p || '').replace('app.asar', 'app.asar.unpacked');
+function bundledJava() {
+  const cands = [];
+  try { if (process.resourcesPath) { cands.push(path.join(process.resourcesPath, 'app.asar.unpacked', 'jre', 'bin', exeName)); cands.push(path.join(process.resourcesPath, 'jre', 'bin', exeName)); } } catch {}
+  cands.push(path.join(__dirname, '..', 'jre', 'bin', exeName));
+  cands.push(unpacked(path.join(__dirname, '..', 'jre', 'bin', exeName)));
+  cands.push(path.join(app.getAppPath(), '..', 'jre', 'bin', exeName));
+  cands.push(unpacked(path.join(app.getAppPath(), '..', 'jre', 'bin', exeName)));
+  for (const c of cands) { try { if (c && fs.existsSync(c)) return c; } catch {} }
+  return null;
+}
+const javaBin = () => {
+  const s = String((store.settings && store.settings.javaPath) || '').trim();
+  if (s && fs.existsSync(s)) return s;
+  return bundledJava() || 'java';
+};
+function bundledCsEngineArg() {
+  const cands = [];
+  try { if (process.resourcesPath) { cands.push(path.join(process.resourcesPath, 'app.asar.unpacked', 'cs-engine', 'lumen-bridge.args')); cands.push(path.join(process.resourcesPath, 'cs-engine', 'lumen-bridge.args')); } } catch {}
+  cands.push(path.join(__dirname, '..', 'cs-engine', 'lumen-bridge.args'));
+  cands.push(unpacked(path.join(__dirname, '..', 'cs-engine', 'lumen-bridge.args')));
+  try { cands.push(path.join(app.getAppPath(), '..', 'cs-engine', 'lumen-bridge.args')); } catch {}
+  try { cands.push(unpacked(path.join(app.getAppPath(), '..', 'cs-engine', 'lumen-bridge.args'))); } catch {}
+  for (const c of cands) { try { if (c && fs.existsSync(c)) return c; } catch {} }
+  return null;
+}
+function bundledHkLib() {
+  const cands = [];
+  try { if (process.resourcesPath) cands.push(path.join(process.resourcesPath, 'app.asar.unpacked', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')); } catch {}
+  cands.push(path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib'));
+  cands.push(unpacked(path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')));
+  for (const c of cands) { try { if (c && fs.existsSync(c)) return c; } catch {} }
+  return null;
+}
 
 async function http(url, opts = {}) {
   const r = await fetch(url, { ...opts, headers: { 'User-Agent': UA, ...(opts.headers || {}) }, signal: AbortSignal.timeout(20000) });
@@ -292,11 +333,21 @@ const cs3 = {
     let u = rawGh(url.trim()); if (!u.endsWith('.json')) u = u.replace(/\/+$/, '') + '/repo.json';
     const repo = await getJson(u); let plugins = repo.plugins || [];
     for (const l of repo.pluginLists || []) plugins = plugins.concat(await getJson(l));
-    store.cs3 = store.cs3.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, plugins: plugins.map(p => ({ name: p.name, internalName: p.internalName, url: p.url, version: p.version, description: p.description, authors: p.authors, iconUrl: p.iconUrl, tvTypes: p.tvTypes, installed: false })) }); save(); return store.cs3;
+    const old = store.cs3.find(r => r.url === u);
+    store.cs3 = store.cs3.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, plugins: plugins.map(p => ({ name: p.name, internalName: p.internalName, url: p.url, version: p.version, description: p.description, authors: p.authors, iconUrl: p.iconUrl, tvTypes: p.tvTypes, installed: !!(old && old.plugins.find(o => o.name === p.name && o.installed)) })) }); save(); return store.cs3;
   },
   async install(repoUrl, name) {
-    const p = store.cs3.find(r => r.url === repoUrl).plugins.find(x => x.name === name); const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `${p.internalName || p.name}.cs3`), Buffer.from(await (await http(p.url)).arrayBuffer())); p.installed = true; save(); return store.cs3;
+    const repo = store.cs3.find(r => r.url === repoUrl);
+    const p = repo && repo.plugins.find(x => x.name === name);
+    if (!p) throw new Error('Extension not found in this repo');
+    const file = path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`);
+    // Toggle: the button says Install / Uninstall for the same entry.
+    if (p.installed && fs.existsSync(file)) {
+      try { fs.unlinkSync(file); } catch {}
+      p.installed = false; save(); return store.cs3;
+    }
+    const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, Buffer.from(await (await http(p.url)).arrayBuffer())); p.installed = true; save(); return store.cs3;
   }
 };
 
@@ -417,12 +468,21 @@ const csCall = (op, payload = {}, timeout = 90000) => new Promise((resolve, reje
 });
 async function csStart() {
   if (csProc) return csProviders;
-  const st = store.settings, repo = st.csRepo;
-  if (!repo) throw new Error('Set the CloudStream Desktop repo folder first');
-  const args = path.join(repo, 'desktop-app', 'build', 'lumen-bridge.args');
-  if (!fs.existsSync(args)) throw new Error('Engine not built yet. In that repo run: ./gradlew desktop-app:writeBridgeArgs');
+  let args = bundledCsEngineArg();
+  let cwd = args ? path.dirname(args) : null;
+  if (!args) {
+    // Legacy advanced path: external CloudStream Desktop repo folder (hidden from normal UI).
+    const repo = (store.settings && store.settings.csRepo) || '';
+    const legacy = repo ? path.join(repo, 'desktop-app', 'build', 'lumen-bridge.args') : '';
+    if (legacy && fs.existsSync(legacy)) { args = legacy; cwd = repo; }
+  }
+  if (!args) {
+    // Engine ships separately from the first launch: Stremio/Hikari/Nuvio already work.
+    // This error is shown in Extensions with a one-click setup hint, never a JDK prompt.
+    throw new Error('CloudStream engine is preparing (first launch downloads it automatically). Stremio, Hikari and Nuvio already work.');
+  }
   csErr = ''; csBuf = '';
-  const p = spawn(st.javaPath || 'java', ['@' + args], { cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] }); csProc = p;
+  const p = spawn(javaBin(), ['@' + args], { cwd: cwd || path.dirname(args), stdio: ['pipe', 'pipe', 'pipe'] }); csProc = p;
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { csBuf += d; let i; while ((i = csBuf.indexOf('\n')) >= 0) { const line = csBuf.slice(0, i); csBuf = csBuf.slice(i + 1);
     try { const m = JSON.parse(line), w = csPend.get(m.id); if (w) { clearTimeout(w.t); csPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } catch {} } });
@@ -431,7 +491,7 @@ async function csStart() {
   p.on('exit', () => { csProc = null; csProviders = []; for (const w of csPend.values()) { clearTimeout(w.t); w.reject(new Error('CloudStream engine stopped. ' + csErr.split('\n').filter(Boolean).slice(-2).join(' '))); } csPend.clear(); });
   try { await csCall('ping', {}, 90000); } catch (e) { try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
-  for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.cs3'))) { try { csProviders = await csCall('plugin', { path: path.join(dir, f), trust: !!st.csTrust }, 120000); } catch (e) { console.warn('cs3 load failed', f, e.message); } }
+  for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.cs3'))) { try { csProviders = await csCall('plugin', { path: path.join(dir, f), trust: !!(store.settings && store.settings.csTrust) }, 120000); } catch (e) { console.warn('cs3 load failed', f, e.message); } }
   csProviders = await csCall('providers').catch(() => csProviders);
   return csProviders;
 }
@@ -455,12 +515,14 @@ handlers['cs:links'] = async (provider, data) => {
 const _csi = handlers['cs3:install'];
 handlers['cs3:install'] = async (repoUrl, name) => {
   const r = await _csi(repoUrl, name);
-  if (csProc) { const p = store.cs3.find(x => x.url === repoUrl).plugins.find(x => x.name === name);
-    try { csProviders = await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000); } catch (e) { throw new Error('Downloaded, but the engine could not load it: ' + e.message); } }
+  const p = store.cs3.find(x => x.url === repoUrl).plugins.find(x => x.name === name);
+  if (csProc && p && p.installed) {
+    try { csProviders = await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000); } catch (e) { throw new Error('Installed, but the engine could not load it: ' + e.message); }
+  }
   return r;
 };
 handlers['store:get'] = () => ({ ...store, csProviders, hkProviders, hikari: store.hikari || [] });
-app.whenReady().then(() => { if (store.settings.csAuto && store.settings.csRepo) csStart().catch(() => {}); });
+app.whenReady().then(() => { if (store.settings.csAuto !== false && (bundledCsEngineArg() || store.settings.csRepo)) csStart().catch(() => {}); });
 app.on('before-quit', () => { try { csProc && csProc.kill(); } catch {} });
 
 // ---- Hikari extension host (.jar extensions via the standalone hikari-runner) ----
@@ -500,10 +562,12 @@ async function hkLoadJar(file) {
 async function hkStart() {
   if (hkProc) return hkProviders;
   const st = store.settings;
-  const lib = (st.hikariLib || path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')).replace('app.asar', 'app.asar.unpacked');
-  if (!fs.existsSync(lib)) throw new Error('Runner not built. In the hikari-runner folder run: ./gradlew installDist');
+  const lib = (st.hikariLib && fs.existsSync(st.hikariLib) && st.hikariLib)
+    || bundledHkLib()
+    || (path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')).replace('app.asar', 'app.asar.unpacked');
+  if (!fs.existsSync(lib)) throw new Error('Streaming engine is preparing — please reopen the app in a minute.');
   hkErr = ''; hkBuf = ''; hkErrors = [];
-  const p = spawn(st.javaPath || 'java', ['-Xmx768m', '-cp', path.join(lib, '*'), 'com.hikari.runner.HikariRunnerMain'], { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
+  const p = spawn(javaBin(), ['-Xmx768m', '-cp', path.join(lib, '*'), 'com.hikari.runner.HikariRunnerMain'], { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { hkBuf += d; let i; while ((i = hkBuf.indexOf('\n')) >= 0) { const line = hkBuf.slice(0, i); hkBuf = hkBuf.slice(i + 1); let m; try { m = JSON.parse(line); } catch { continue; }
     if (m.cb === 'webview') { const reply = (results) => { try { p.stdin.write(JSON.stringify({ op: 'cbresult', cid: m.cid, results }) + '\n'); } catch {} }; wvCapture(m).then(reply).catch(() => reply([])); continue; }
@@ -529,7 +593,7 @@ handlers['hk:add'] = async (url) => {
 handlers['hk:install'] = async (repoUrl, name) => {
   const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name);
   fs.writeFileSync(hkJarFile(name), Buffer.from(await (await http(p.url)).arrayBuffer())); p.installed = true; save();
-  if (hkProc) { const r = await hkLoadJar(hkJarFile(name)); if (!r.loaded) throw new Error('Downloaded, but no provider could load: ' + (r.errors || []).join('; ').slice(0, 300)); }
+  if (hkProc) { const r = await hkLoadJar(hkJarFile(name)); if (!r.loaded) throw new Error('Installed, but no provider could load: ' + (r.errors || []).join('; ').slice(0, 300)); }
   return store.hikari;
 };
 handlers['hk:uninstall'] = async (repoUrl, name) => { try { fs.unlinkSync(hkJarFile(name)); } catch {} const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name); p.installed = false; save(); return store.hikari; };
@@ -553,5 +617,5 @@ handlers['hk:streams'] = async (provider, mediaId, eid) => {
     if (s.ytId) o.externalUrl = 'https://www.youtube.com/watch?v=' + s.ytId; else if (s.isTorrent || s.infoHash) { o.infoHash = s.infoHash; o.fileIdx = s.fileIdx; o.sources = (s.trackers || []).map(t => 'tracker:' + t); }
     else if (s.externalUrl) o.externalUrl = s.url; else o.url = s.url; return o; });
 };
-app.whenReady().then(() => { if (store.settings.hkAuto !== false && (store.hikari || []).length) hkStart().catch(() => {}); });
+app.whenReady().then(() => { if (store.settings.hkAuto !== false) hkStart().catch(() => {}); });
 app.on('before-quit', () => { try { hkProc && hkProc.kill(); } catch {} });

@@ -35,7 +35,7 @@ views.home = async () => {
 };
 
 const origDetail = openDetail;
-openDetail = async (m) => { await origDetail(m); const hero = document.querySelector('.hero > div:last-child'); if (!hero) return;
+openDetail = async (m) => { await origDetail(m); const hero = document.querySelector('.dhero > div:last-child') || document.querySelector('.hero > div:last-child'); if (!hero) return;
   const isFav = () => LS.get('lumen:fav', []).some(x => x.id === m.id), b = document.createElement('button');
   b.className = 'btn ghost'; b.style.margin = '8px 0 0 10px'; const set = () => b.textContent = isFav() ? '✓ In My list' : '+ My list'; set();
   b.onclick = () => { let f = LS.get('lumen:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [m, ...f]; LS.set('lumen:fav', f); set(); };

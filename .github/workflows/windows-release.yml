@@ -21,6 +21,57 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Install JS deps
         run: npm install
+      - name: Bundle portable JRE (users never install Java)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force jre | Out-Null
+          if (-not (Test-Path 'jre/bin/java.exe')) {
+            $url = 'https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jre/hotspot/normal/eclipse'
+            Invoke-WebRequest -Uri $url -OutFile jre.zip
+            $tmp = Join-Path $PWD 'jre-tmp'
+            if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+            New-Item -ItemType Directory -Force $tmp | Out-Null
+            Expand-Archive jre.zip $tmp
+            $inner = Get-ChildItem $tmp | Select-Object -First 1
+            Copy-Item (Join-Path $inner.FullName '*') jre/ -Recurse -Force
+            Remove-Item jre.zip -Force
+            Remove-Item $tmp -Recurse -Force
+          }
+          Get-ChildItem jre/bin/java.exe | Select-Object FullName, Length
+          & jre/bin/java.exe -version
+      - name: Prebuild CloudStream engine (best effort, never fails the release)
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path 'cs-engine/lumen-bridge.args') { Write-Host 'cs-engine already present, skipping'; exit 0 }
+          git clone --depth 1 --recurse-submodules https://github.com/errorcode26/cloudstream-desktop-unofficial cs-src
+          Copy-Item cloudstream-bridge/LumenBridgeMain.kt cs-src/desktop-app/src/main/kotlin/com/lagradost/cloudstream3/desktop/bridge/ -Force
+          $g = Get-Content cloudstream-bridge/bridge.gradle.kts.txt -Raw
+          if (-not (Select-String -Path cs-src/desktop-app/build.gradle.kts -Pattern 'writeBridgeArgs' -Quiet)) { Add-Content cs-src/desktop-app/build.gradle.kts $g }
+          Push-Location cs-src
+          .\gradlew.bat desktop-app:writeBridgeArgs
+          Pop-Location
+          $argsFile = 'cs-src/desktop-app/build/lumen-bridge.args'
+          $text = Get-Content $argsFile -Raw
+          $m = [regex]::Match($text, '-cp\s+"([^"]+)"')
+          if (-not $m.Success) { throw 'could not parse classpath from lumen-bridge.args' }
+          $jars = $m.Groups[1].Value -split ';'
+          New-Item -ItemType Directory -Force cs-engine/lib | Out-Null
+          $seen = @{}
+          $rel = @()
+          foreach ($j in $jars) {
+            $j = $j.Trim()
+            if (-not $j -or -not (Test-Path $j)) { continue }
+            $base = Split-Path $j -Leaf
+            if ($seen.ContainsKey($base)) { $n = $seen[$base] + 1; $seen[$base] = $n; $base = [IO.Path]::GetFileNameWithoutExtension($base) + "-$n" + [IO.Path]::GetExtension($base) }
+            else { $seen[$base] = 0 }
+            Copy-Item $j (Join-Path 'cs-engine/lib' $base) -Force
+            $rel += "lib/$base"
+          }
+          $cp = $rel -join ';'
+          Set-Content cs-engine/lumen-bridge.args "-Xmx1g`n-Djava.security.manager=allow`n-Djava.awt.headless=true`n-Dfile.encoding=UTF-8`n-cp`n`"$cp`"`ncom.lagradost.cloudstream3.desktop.bridge.LumenBridgeMain`n" -Encoding Ascii
+          Get-ChildItem cs-engine | Select-Object Name, Length
+          Remove-Item cs-src -Recurse -Force
       - name: Build hikari-runner engine
         working-directory: hikari-runner
         run: .\gradlew.bat installDist
@@ -60,7 +111,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          $files = @(Get-ChildItem -Path "dist\*" -File -Include "*.exe","*.msi" | Select-Object -ExpandProperty FullName)
+          $files = @(Get-ChildItem -Path "dist" -Recurse -File -Include "*.exe","*.msi" | Select-Object -ExpandProperty FullName)
           if ($files.Count -eq 0) { Write-Error "No installers built"; exit 1 }
           gh release create $tag @files --repo "$env:GITHUB_REPOSITORY" --title "lumin-Hikari $tag" --notes "Windows installers (exe + msi) built from $tag." 2>$null
           if ($LASTEXITCODE -ne 0) { gh release upload $tag @files --repo "$env:GITHUB_REPOSITORY" --clobber }

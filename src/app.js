@@ -5,8 +5,8 @@ const toast = (m) => { const t = $('#toast'); t.textContent = m; t.className = '
 const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message); } };
 const refresh = async () => { S = await api('store:get'); };
 
-const card = (m) => `<div class="card" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
-const bindCards = (root) => root.querySelectorAll('.card').forEach(c => c.onclick = () => openDetail(JSON.parse(c.dataset.m)));
+const card = (m) => `<div class="card" tabindex="0" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
+const bindCards = (root) => root.querySelectorAll('.card').forEach(c => { c.onclick = () => openDetail(JSON.parse(c.dataset.m)); c.onkeydown = (e) => { if (e.key === 'Enter') openDetail(JSON.parse(c.dataset.m)); }; });
 
 // ---------- providers / feed ----------
 const PKEY = (kind, id) => kind + ':' + id;
@@ -19,8 +19,8 @@ function installedProviders() {
 }
 const selProv = () => (S.settings && S.settings.selProv) || 'all';
 const multiOn = () => !!(S.settings && S.settings.multiFeed);
-function tickedCs() { try { return typeof csActive === 'function' ? csActive() : []; } catch { return []; } }
-function tickedHk() { try { return typeof hkActive === 'function' ? hkActive() : []; } catch { return []; } }
+function tickedCs() { try { if (typeof csActive === 'function') { const a = csActive(); if (a && a.length) return a; } } catch {} return (S.csProviders || []).map(p => p.name); }
+function tickedHk() { try { if (typeof hkActive === 'function') { const a = hkActive(); if (a && a.length) return a; } } catch {} return (S.hkProviders || []).map(p => p.id); }
 function orderedFeed() {
   const off = new Set((S.settings && S.settings.feedOff) || []);
   const keys = [...tickedCs().map(n => PKEY('cs', n)), ...tickedHk().map(n => PKEY('hk', n))].filter(k => !off.has(k));
@@ -140,17 +140,15 @@ const runSearch = guard(async (q) => {
   res.innerHTML = html || '<div class="empty">No results.</div>'; bindCards(res);
 });
 
-// ---------- detail & streams ----------
-function scopeButtons(meta, id, title, originName, engineCount) {
-  const box = $('#streams');
-  box.innerHTML = `<div class="empty" style="padding:14px">Servers from:</div><div class="scopebox"><button class="btn" id="sc-this">This extension<small style="display:block;font-weight:400">${esc(originName)}</small></button><button class="btn ghost" id="sc-all">All installed<small style="display:block;font-weight:400">${engineCount} providers</small></button></div>`;
-  $('#sc-this').onclick = () => loadStreams(meta, id, title, 'this');
-  $('#sc-all').onclick = () => loadStreams(meta, id, title, 'all');
-}
+// ---------- detail (FULL page, scrollable) & servers (FULL page, backdrop + chips) ----------
+let viewBack = null; // where ← returns to
+const engineOf = (s) => s.engine || (/hikari/i.test(s.source || '') ? 'hikari' : /nuvio/i.test(s.source || '') ? 'nuvio' : /cloudstream/i.test(s.source || '') ? 'cloudstream' : 'stremio');
 
 async function openDetail(m) {
-  const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
-  modal.innerHTML = '<div class="sheet dsheet"><div class="empty">Loading…</div></div>';
+  tab = 'detail';
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === 'home'));
+  const v = $('#view'); v.scrollTop = 0;
+  v.innerHTML = '<div class="dpage"><div class="empty">Loading…</div></div>';
   try {
     let meta = m, eps = [];
     const isCS = !!(m.src && m.src.startsWith('cs:')), isHK = !!(m.src && m.src.startsWith('hk:'));
@@ -174,21 +172,21 @@ async function openDetail(m) {
     }
     const stillFor = (e, i) => e.image || (stills[i + 1] && stills[i + 1].still) || meta.backdrop || meta.poster || '';
     const isSeries = meta.type !== 'movie' && eps.length > 1;
-    const sheet = $('.sheet');
-    sheet.innerHTML = `<div class="dhero" style="background-image:url('${esc(meta.backdrop || meta.poster || '')}')"><button class="dbback" id="dback">←</button>
+    meta.__mid = m.id;
+    const page = $('.dpage');
+    page.innerHTML = `<div class="dhero" style="background-image:url('${esc(meta.backdrop || meta.poster || '')}')"><button class="dbback" id="dback">←</button>
       <div class="dinfo"><span class="tag">${esc(isCS ? 'CloudStream · ' + prov : isHK ? 'Hikari · ' + prov : meta.src || 'Stremio')}</span>
       <h1>${esc(meta.name)}</h1>
       <div class="dmeta">${[meta.year || meta.releaseInfo, meta.type === 'movie' ? 'Movie' : 'TV Series', meta.runtime, tinfo && tinfo.rating ? 'TMDB ' + Number(tinfo.rating).toFixed(1) : null, meta.imdbRating && '★ ' + meta.imdbRating].filter(Boolean).join(' &nbsp;·&nbsp; ')} ${(meta.genres || []).map(g => `<span class="tag">${esc(g)}</span>`).join('')}</div>
       <p class="d">${esc(meta.description || meta.overview || '')}</p>
       <div class="drow"><button class="btn" id="watch">▶ ${isSeries ? 'Play S1 E1' : 'Find streams'}</button></div></div></div>
       <div class="dbody">${isSeries ? `<div class="eprow"><input class="in" id="epq" placeholder="Find episode by number or name…"><button class="btn ghost" id="epsort">Sort ↓</button></div><div class="eps epgrid" id="epgrid"></div>` : ''}
-      <div id="streams" style="margin-top:18px"></div>
       ${cast.length ? `<h2>Cast &amp; Crew</h2><div class="castrow">${cast.map(c => `<div class="castcard"><div class="cp" style="background-image:url('${esc(c.photo || '')}')"></div><b>${esc(c.name)}</b><small>${esc(c.character || '')}</small></div>`).join('')}</div>` : ''}
       ${studios.length ? `<h2>Production studios</h2><div class="studios">${studios.map(s => s.logo ? `<img src="${esc(s.logo)}" title="${esc(s.name)}" alt="">` : `<span class="tag">${esc(s.name)}</span>`).join('')}</div>` : ''}</div>`;
-    $('#dback').onclick = () => modal.hidden = true;
+    $('#dback').onclick = () => { tab = 'home'; views.home(); };
     const renderEps = (list) => {
       $('#epgrid').innerHTML = list.map((e, i) => `<button class="epcard" data-i="${eps.indexOf(e)}"><div class="epimg">${stillFor(e, eps.indexOf(e)) ? `<img src="${esc(stillFor(e, eps.indexOf(e)))}" loading="lazy" alt="">` : ''}<span class="epnum">${eps.indexOf(e) + 1}</span></div><div class="ept"><b>${esc((e.title || '').split('·')[0].trim() || ('Episode ' + (eps.indexOf(e) + 1)))}</b><span>${esc(e.title || '')}</span></div></button>`).join('');
-      $('#epgrid').querySelectorAll('.epcard').forEach(b => b.onclick = () => loadStreams(meta, eps[+b.dataset.i].id, eps[+b.dataset.i].title));
+      $('#epgrid').querySelectorAll('.epcard').forEach(b => b.onclick = () => openServers(meta, eps, +b.dataset.i));
     };
     if (isSeries) {
       let desc = false, q = '';
@@ -196,69 +194,207 @@ async function openDetail(m) {
       $('#epq').oninput = (e) => { q = e.target.value.trim().toLowerCase(); applyEps(); };
       $('#epsort').onclick = (e) => { desc = !desc; e.target.textContent = desc ? 'Sort ↑' : 'Sort ↓'; applyEps(); };
       applyEps();
-      $('#watch').onclick = () => loadStreams(meta, eps[0].id, eps[0].title);
+      $('#watch').onclick = () => openServers(meta, eps, 0);
     } else {
-      $('#watch').onclick = () => loadStreams(meta, meta.type === 'movie' && isHK ? null : m.id, meta.name);
+      $('#watch').onclick = () => openServers(meta, [{ id: meta.type === 'movie' && isHK ? null : m.id, title: meta.name }], 0);
     }
-  } catch (e) { $('.sheet').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  } catch (e) { const pg = $('.dpage'); if (pg) pg.innerHTML = `<div class="empty">${esc(e.message)}</div><div style="text-align:center"><button class="btn" onclick="void 0" id="derrback">← Back</button></div>`; const bb = $('#derrback'); if (bb) bb.onclick = () => views.home(); }
 }
 
-async function loadStreams(meta, id, title, scope) {
-  const box = $('#streams'); if (!box) return; box.innerHTML = '<div class="empty">Asking every source…</div>';
+// Ask every engine for servers, tagged so the Servers page can filter by chip.
+async function collectServers(meta, id, onOne) {
   const type = meta.type === 'movie' ? 'movie' : 'series';
   const isCS = !!(meta.src && meta.src.startsWith('cs:')), isHK = !!(meta.src && meta.src.startsWith('hk:'));
   const prov = isCS ? meta.src.slice(3) : isHK ? meta.src.slice(3) : null;
-  if ((isCS || isHK) && !scope) {
-    const n = (isCS ? tickedCs() : tickedHk()).length;
-    if (n > 1) return scopeButtons(meta, id, title, prov, n);
-    scope = 'this';
-  }
-  const all = [], add = (p) => p.then(r => all.push(...r)).catch(() => {});
+  const out = [];
+  const tag = (engine) => (rows) => {
+    const list = (rows || []).filter(Boolean).map(r => ({ ...r, engine: r.engine || engine }));
+    out.push(...list.filter(s => !s.error));
+    try { onOne && onOne([...out]); } catch {}
+  };
   const jobs = [];
+  const add = (engine, p) => jobs.push(p.then(tag(engine)).catch(() => {}));
   if (isCS) {
-    const list = scope === 'all' ? tickedCs() : [prov];
-    for (const n of list) jobs.push(add(api('cs:links', n, id)));
+    for (const n of tickedCs()) add('cloudstream', api('cs:links', n, id));
   } else if (isHK) {
-    const list = scope === 'all' ? tickedHk() : [prov];
-    for (const n of list) jobs.push(add(api('hk:streams', n, meta.id, id)));
-  } else if (meta.src) jobs.push(add(api('hikari:streams', meta.src, id)));
-  else { jobs.push(add(api('stremio:streams', type, id))); if (S.nuvio.some(r => r.scrapers.some(s => s.installed))) jobs.push(add(api('nuvio:streams', type, id))); }
+    for (const n of tickedHk()) add('hikari', api('hk:streams', n, meta.id, id));
+  } else if (meta.src) {
+    add('hikari', api('hikari:streams', meta.src, id));
+  } else {
+    add('stremio', api('stremio:streams', type, id));
+    add('nuvio', api('nuvio:streams', type, id));
+  }
   await Promise.all(jobs);
-  const errs = all.filter(s => s.error), good = all.filter(s => !s.error);
-  box.innerHTML = (good.map((s, i) => `<div class="stream" data-i="${i}"><div class="t"><b>${esc(s.source || '')}</b>\n${esc(s.title || s.name || s.description || s.url || s.infoHash)}</div>${s.url ? '<span class="tag">play</span>' : s.infoHash ? '<span class="tag warn">torrent</span>' : s.externalUrl ? '<span class="tag">open</span>' : ''}</div>`).join('') || '<div class="empty">No streams found.</div>') + errs.map(e => `<div class="mute">⚠ ${esc(e.error)}</div>`).join('');
-  box.querySelectorAll('.stream').forEach(el => el.onclick = () => play(good[+el.dataset.i], title, meta.poster || meta.backdrop));
+  return out;
+}
+
+// Full-window servers screen: fullscreen TMDB backdrop, chips on top, list below.
+async function openServers(meta, eps, epIdx) {
+  tab = 'servers';
+  document.querySelectorAll('#nav button').forEach(b => b.classList.remove('on'));
+  const v = $('#view'); v.scrollTop = 0;
+  const ep = eps[Math.max(0, Math.min(epIdx || 0, eps.length - 1))] || { id: null, title: meta.name };
+  const epTitle = ep.title || meta.name;
+  const curEp = eps.indexOf(ep);
+  const bg = meta.backdrop || meta.poster || '';
+  let filter = 'all';
+  let servers = [];
+  let done = false;
+  const counts = () => ({ all: servers.length, stremio: servers.filter(s => engineOf(s) === 'stremio').length, hikari: servers.filter(s => engineOf(s) === 'hikari').length, nuvio: servers.filter(s => engineOf(s) === 'nuvio').length, cloudstream: servers.filter(s => engineOf(s) === 'cloudstream').length });
+  v.innerHTML = `<div class="srvpage"><div class="srvbg" style="background-image:url('${esc(bg)}')"></div><div class="srvshade"></div>
+    <div class="srvbody"><button class="dbback" id="srvback">←</button>
+    <div class="srvhead"><span class="tag">${esc(meta.type === 'movie' ? 'Movie' : 'Episode')}</span><h1>${esc(meta.name)}</h1><p class="mute">${esc(epTitle)}</p></div>
+    <div class="chips" id="srvchips"></div>
+    <div id="srvlist"><div class="empty">Asking every source…</div></div></div></div>`;
+  $('#srvback').onclick = () => openDetail({ id: meta.__mid || meta.id, type: meta.type, name: meta.name, poster: meta.poster, base: meta.base, src: meta.src });
+  const chips = [['all', 'All'], ['stremio', 'Stremio'], ['hikari', 'Hikari'], ['nuvio', 'Nuvio'], ['cloudstream', 'CloudStream']];
+  const render = () => {
+    const c = counts();
+    $('#srvchips').innerHTML = chips.map(([k, l]) => `<button class="chip ${filter === k ? 'on' : ''}" data-f="${k}">${esc(l)} · ${c[k] || 0}</button>`).join('');
+    $('#srvchips').querySelectorAll('[data-f]').forEach(b => b.onclick = () => { filter = b.dataset.f; render(); });
+    const list = servers.filter(s => filter === 'all' || engineOf(s) === filter);
+    $('#srvlist').innerHTML = (list.length ? list.map((s, i) => `<div class="stream" data-i="${servers.indexOf(s)}"><div class="t"><b>${esc(s.source || engineOf(s))}</b>\n${esc(s.title || s.name || s.description || s.url || s.infoHash || '')}</div>${s.url ? '<span class="tag">play</span>' : s.infoHash ? '<span class="tag warn">torrent</span>' : s.externalUrl ? '<span class="tag">open</span>' : ''}</div>`).join('') : (done ? '<div class="empty">No streams found for this filter. Try All — or wait a minute and reopen if engines are still starting (see Extensions).</div>' : '<div class="empty">Asking every source…</div>'))
+      + (done ? '' : `<div class="mute" style="text-align:center;padding:10px">${servers.length} found so far…</div>`);
+    $('#srvlist').querySelectorAll('.stream').forEach(el => el.onclick = () => playFromList(servers, +el.dataset.i, epTitle, meta, eps, curEp));
+  };
+  // Keep the origin id so ← can rebuild detail.
+  meta.__mid = meta.__mid || meta.id;
+  render();
+  servers = await collectServers(meta, ep.id, (live) => { servers = live; if (tab === 'servers') render(); });
+  done = true; if (tab === 'servers') render();
+  // Expose the finished list to the player drawer even if the user already pressed play.
+  window.__lastServers = { list: servers, meta, eps };
+}
+
+// Back-compat: anything that called loadStreams(meta, id, title) now opens the servers page.
+async function loadStreams(meta, id, title) {
+  const eps = [{ id, title }];
+  return openServers(meta, eps, 0);
 }
 
 // ---------- player ----------
-const vid = $('#vid'); let hls = null, hideT;
-function ploadShow(poster, title, sub) {
-  $('#pload').hidden = false;
-  if (poster) $('#plimg').src = poster; else $('#plimg').removeAttribute('src');
-  $('#pltitle').textContent = title || ''; $('#plsub').textContent = sub || 'Loading…';
+const vid = $('#vid'); let hls = null, hideT, playToken = 0;
+let ploadBg = '', ploadTitle = '';
+function ploadShow(bg, title, sub) {
+  if (bg) ploadBg = bg; if (title) ploadTitle = title;
+  const pl = $('#pload'); pl.hidden = false;
+  pl.style.backgroundImage = ploadBg ? `url("${String(ploadBg).replace(/"/g, '')}")` : 'none';
+  const img = $('#plimg'); if (img) img.hidden = true;
+  $('#pltitle').textContent = ploadTitle || ''; $('#plsub').textContent = sub || 'Loading…';
 }
 function ploadHide() { $('#pload').hidden = true; }
-async function play(s, title, poster) {
-  if (s.externalUrl) return api('open:external', s.externalUrl);
-  if (!s.url) return toast(s.infoHash ? 'Torrent streams need a torrent engine (not included in this build)' : 'Stream has no playable URL');
-  const hdr = s.headers || (s.behaviorHints && s.behaviorHints.proxyHeaders && s.behaviorHints.proxyHeaders.request);
-  if (hdr) await api('player:headers', s.url, hdr);
-  $('#modal').hidden = true; $('#player').hidden = false; $('#ptitle').textContent = title || '';
-  api('player:state', true).catch(() => {});
-  ploadShow(poster, title);
-  if (hls) { hls.destroy(); hls = null; }
-  if (/\.m3u8|m3u8/i.test(s.url) && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.loadSource(s.url); hls.attachMedia(vid); hls.on(Hls.Events.ERROR, (_, d) => d.fatal && toast('Playback error: ' + d.details)); }
-  else vid.src = s.url;
-  vid.onerror = () => { toast('Cannot play this stream (codec or host blocked)'); };
+function setupSubs(s) {
   const sel = $('#psub'); sel.innerHTML = '<option value="-1">Subtitles off</option>';
   vid.querySelectorAll('track').forEach(t => t.remove());
   (s.subtitles || []).forEach((t, i) => { const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = t.lang || 'Sub ' + (i + 1); tr.src = t.url; tr.default = false; vid.appendChild(tr); sel.add(new Option(tr.label, i)); });
-  vid.play().catch(() => {});
+}
+// Try ONE server; resolves when video actually plays, rejects on error/timeout so the caller can try the next.
+function tryPlayOnce(s, title, bg) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      if (s.externalUrl) { api('open:external', s.externalUrl); return resolve('external'); }
+      let item = s;
+      if (item.infoHash && !item.url) {
+        ploadShow(bg, title, `Starting torrent (${esc(item.source || 'peer')})…`);
+        try {
+          const r = await api('torrent:start', item.infoHash, item.fileIdx, (item.sources || []).filter(x => String(x).startsWith('tracker:')).map(x => String(x).slice(8)));
+          item = { ...item, url: r.url };
+        } catch (e) { return reject(e); }
+      }
+      if (!item.url) return reject(new Error(item.infoHash ? 'Torrent has no playable file' : 'Stream has no playable URL'));
+      const hdr = item.headers || (item.behaviorHints && item.behaviorHints.proxyHeaders && item.behaviorHints.proxyHeaders.request);
+      if (hdr) await api('player:headers', item.url, hdr).catch(() => {});
+      const my = ++playToken;
+      const fail = (e) => { if (my !== playToken) return; try { cleanup(); } catch {} reject(e || new Error('unplayable')); };
+      const ok = () => { if (my !== playToken) return; cleanup(); resolve(true); };
+      const to = setTimeout(() => fail(new Error('Timed out — trying next server')), 15000);
+      const onErr = () => fail(new Error('Playback error — trying next server'));
+      const onHlsErr = (_, d) => { if (d && d.fatal) fail(new Error('Playback error: ' + d.details)); };
+      const cleanup = () => { clearTimeout(to); vid.removeEventListener('playing', ok); vid.removeEventListener('error', onErr); if (hls) { try { hls.off(Hls.Events.ERROR, onHlsErr); } catch {} } };
+      if (hls) { try { hls.destroy(); } catch {} hls = null; }
+      $('#player').hidden = false; $('#ptitle').textContent = title || '';
+      api('player:state', true).catch(() => {});
+      ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
+      setupSubs(item);
+      vid.addEventListener('playing', ok, { once: true });
+      vid.addEventListener('error', onErr, { once: true });
+      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); hls.loadSource(item.url); hls.attachMedia(vid); }
+      else { try { vid.src = item.url; } catch (e) { return fail(e); } }
+      try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
+    } catch (e) { reject(e); }
+  });
+}
+// Play from a server list with automatic fast fallback to the next working server.
+async function playFromList(list, idx, title, meta, eps, epIdx) {
+  if (!list || !list.length) return toast('No streams found.');
+  const bg = (meta && (meta.backdrop || meta.poster)) || '';
+  window.__playerCtx = { servers: [...list], sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0 };
+  const order = [idx || 0, ...list.map((_, i) => i).filter(i => i !== (idx || 0))];
+  let lastErr = null;
+  for (let k = 0; k < order.length; k++) {
+    const i = order[k], s = list[i];
+    if (k > 0) toast(`Server ${k + 1}/${order.length}…`);
+    try {
+      await tryPlayOnce(s, title, bg);
+      window.__playerCtx.sidx = i; window.__playerCtx.servers = [...list];
+      $('#ptitle').textContent = title || '';
+      refreshPlayerDrawer();
+      // Keep loading the rest in the background so switching is instant.
+      if (meta && eps && eps.length) {
+        const curEp = eps[epIdx || 0];
+        const wantEp = epIdx || 0;
+        const keep = (live) => { try { const c2 = window.__playerCtx; if (c2 && c2.meta === meta && c2.epIdx === wantEp) { c2.servers = live; refreshPlayerDrawer(); } } catch {} };
+        collectServers(meta, curEp && curEp.id, keep).then(keep).catch(() => {});
+      }
+      return;
+    } catch (e) { lastErr = e; }
+  }
+  ploadShow(bg, title, 'Every server failed for this episode. Try another episode.');
+  toast((lastErr && lastErr.message) || 'Every server failed for this episode.');
+}
+async function play(s, title, poster) {
+  const meta = { name: title, poster: poster || '', backdrop: poster || '', type: 'movie' };
+  return playFromList([s], 0, title, meta, [], 0);
+}
+function playerDrawer(title, rows, onPick) {
+  let dr = $('#drawer');
+  if (!dr) { dr = document.createElement('div'); dr.id = 'drawer'; $('#player').appendChild(dr); }
+  if (!dr.hidden && dr.dataset.k === title) { dr.hidden = true; return; }
+  dr.dataset.k = title; dr.hidden = false;
+  dr.innerHTML = `<h3>${esc(title)}</h3>`;
+  rows.forEach((label, i) => { const b = document.createElement('button'); b.textContent = String(label).slice(0, 110); b.onclick = () => { dr.hidden = true; onPick(i); }; dr.appendChild(b); });
+}
+function refreshPlayerDrawer() {
+  const dr = $('#drawer');
+  if (!dr || dr.hidden || !window.__playerCtx) return;
+  const k = dr.dataset.k; dr.hidden = true;
+  if (k === 'Servers') window.openPlayerServers(); else if (k === 'Episodes') window.openPlayerEpisodes();
+}
+window.openPlayerServers = () => {
+  const c = window.__playerCtx; if (!c || !c.servers || !c.servers.length) return toast('Servers still loading…');
+  playerDrawer('Servers', c.servers.map((s, i) => `${i === c.sidx ? '▶ ' : ''}${engineOf(s)} · ${s.source || ''} · ${(s.title || s.name || '').slice(0, 60)}`), (i) => playFromList(c.servers, i, c.title, c.meta, c.eps, c.epIdx));
+};
+window.openPlayerEpisodes = () => {
+  const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return toast('This plays a single movie.');
+  playerDrawer('Episodes', c.eps.map((e, i) => `${i === c.epIdx ? '▶ ' : ''}${e.title || ('Episode ' + (i + 1))}`), (i) => playEpisode(i));
+};
+async function playEpisode(i) {
+  const c = window.__playerCtx; if (!c) return;
+  const ep = c.eps[i]; if (!ep) return;
+  const title = ep.title || c.meta.name;
+  ploadShow(c.meta.backdrop || c.meta.poster, title, 'Asking every source…');
+  try {
+    const live = await collectServers(c.meta, ep.id);
+    if (!live.length) return toast('No streams found for this episode.');
+    return playFromList(live, 0, title, c.meta, c.eps, i);
+  } catch (e) { toast(e.message); }
 }
 vid.onplaying = ploadHide;
-vid.onwaiting = () => { if (!vid.ended) ploadShow($('#plimg').src || null, $('#pltitle').textContent, 'Buffering…'); };
-let closePlayer = () => { vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
+vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
+let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60).padStart(2, '0'))}` : '0:00';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
+$('#psrvs').onclick = () => window.openPlayerServers(); $('#peps').onclick = () => window.openPlayerEpisodes();
 $('#pm').onclick = () => vid.muted = !vid.muted; $('#vol').oninput = (e) => vid.volume = e.target.value;
 $('#pfs').onclick = () => document.fullscreenElement ? document.exitFullscreen() : $('#player').requestFullscreen();
 $('#pspeed').onchange = (e) => vid.playbackRate = +e.target.value;
@@ -306,18 +442,19 @@ async function viewExt() {
     }
   } else if (extTab === 'cs') {
     if (!extOpen) {
-      body.innerHTML = `${addBox('x-cs', 'CloudStream repo', 'https://raw.githubusercontent.com/…/repo.json', 'Add repo', 'Browse and download .cs3 plugins.')}
-      <div class="repogrid">${(S.cs3 || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'CLOUDSTREAM', r.url)).join('') || '<div class="empty">No repos yet.</div>'}</div>`;
+      body.innerHTML = `${addBox('x-cs', 'CloudStream repo', 'https://raw.githubusercontent.com/…/repo.json', 'Add repo', 'Paste a repo link, open it, then click Install. No downloads, no setup — the engine is built in.')}
+      <div class="repogrid">${(S.cs3 || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'CLOUDSTREAM', r.url)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'cs3', b.dataset.rmrepo); views.ext(); }));
     } else {
       const r = (S.cs3 || []).find(x => x.url === extOpen);
       if (!r) { extOpen = null; return views.ext(); }
+      const inst = (S.csProviders || []).map(p => p.name);
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
-      <div class="extgrid">${r.plugins.map(p => `<div class="extcard"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc(p.description || '')}</div></div><button class="btn sm ${p.installed ? 'ghost' : ''}" data-cs="${esc(r.url)}" data-n="${esc(p.name)}">${p.installed ? 'Downloaded' : 'Download'}</button></div>`).join('')}</div>`;
+      <div class="extgrid">${r.plugins.map(p => { const on = p.installed || inst.includes(p.name); return `<div class="extcard"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc(p.description || '')}</div></div><button class="btn sm ${on ? 'ghost' : ''}" data-cs="${esc(r.url)}" data-n="${esc(p.name)}">${on ? 'Uninstall' : 'Install'}</button></div>`; }).join('')}</div>`;
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
-      body.querySelectorAll('[data-cs]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api('cs3:install', b.dataset.cs, b.dataset.n); views.ext(); }));
+      body.querySelectorAll('[data-cs]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api('cs3:install', b.dataset.cs, b.dataset.n); toast('Installed'); await refresh(); views.ext(); }));
     }
   } else if (extTab === 'nuvio') {
     body.innerHTML = `${addBox('x-nu', 'Nuvio scraper repos', 'https://github.com/owner/repo', 'Add repo', 'Repo with a manifest.json listing JS scrapers. TMDB key is built in.')}

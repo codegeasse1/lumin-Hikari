@@ -3,7 +3,7 @@ const $$ = (s) => [...document.querySelectorAll(s)], pl = $('#player'); let AUTO
 const cfg = () => S.settings || {}, setCfg = async (o) => { S.settings = await api('settings:set', o); };
 const visEps = () => $$('.eps button').filter(b => b.style.display !== 'none');
 document.addEventListener('click', (e) => { const b = e.target.closest('.eps button'); if (b) CUR = b; }, true);
-const _ls = loadStreams; loadStreams = async (...a) => { await _ls(...a); if (AUTO) { AUTO = false; const el = $$('#streams .stream').find(x => x.querySelector('.tag:not(.warn)')); el ? el.click() : toast('No playable stream for that episode'); } };
+const _ls = loadStreams; loadStreams = async (...a) => { await _ls(...a); if (AUTO) { AUTO = false; const el = [...document.querySelectorAll('#srvlist .stream, #streams .stream')].find(x => x.querySelector('.tag:not(.warn)')); el ? el.click() : toast('No playable stream for that episode'); } };
 const nextEp = () => { const l = visEps(), n = l[l.indexOf(CUR) + 1]; if (!n) return toast('No next episode'); AUTO = true; n.click(); };
 vid.addEventListener('ended', () => { if (visEps().length) nextEp(); });
 
@@ -54,7 +54,7 @@ vid.addEventListener('play', () => send({ t: 'play', pos: vid.currentTime })); v
 // player keys
 document.addEventListener('keydown', (e) => { if (pl.hidden || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return; const k = e.key.toLowerCase();
   const shift = (d) => $$('video').length && [...vid.textTracks].forEach(t => [...(t.cues || [])].forEach(c => { c.startTime += d; c.endTime += d; }));
-  if (k === 'n' && e.shiftKey) nextEp(); else if (k === 'e') drawer('Episodes', visEps(), true); else if (k === 'q') drawer('Sources', $$('#streams .stream')); else if (k === 'd') night(); else if (k === 'g') { shift(-.1); toast('Subtitle -100ms'); } else if (k === 'h') { shift(.1); toast('Subtitle +100ms'); }
+  if (k === 'n' && e.shiftKey) nextEp(); else if (k === 'e') window.openPlayerEpisodes(); else if (k === 'q') window.openPlayerServers(); else if (k === 'd') night(); else if (k === 'g') { shift(-.1); toast('Subtitle -100ms'); } else if (k === 'h') { shift(.1); toast('Subtitle +100ms'); }
   else if (e.shiftKey && (e.key === '>' || e.key === '<')) { vid.playbackRate = Math.max(.25, Math.min(4, vid.playbackRate + (e.key === '>' ? .25 : -.25))); toast(vid.playbackRate + 'x'); } else if (e.key === '/') vid.playbackRate = 1; });
 
 // settings
@@ -73,7 +73,21 @@ const _s = views.settings; views.settings = async () => { await _s(); const c = 
 const _h = views.home; views.home = async () => { await _h(); if ($('.feat')) return; try { const a = S.addons[0], c = (a.manifest.catalogs || []).find(c => !(c.extra || []).some(e => e.isRequired)), j = await api('stremio:catalog', a.base, c.type, c.id), m = j.metas.find(x => x.background && x.description);
   if (m) { const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${m.background}')`; f.innerHTML = `<div><h1>${esc(m.name)}</h1><p>${esc(m.description)}</p><button class="btn">▶ Watch</button></div>`; f.querySelector('button').onclick = () => openDetail({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: a.base }); $('#view').insertBefore(f, $('#view').children[1]); } } catch {} };
 
-// keyboard navigation + drag-scroll + touch-friendly rows
+// Server-list playback also feeds resume / Discord / watch-party (single-play wrappers miss it).
+const _pfl = playFromList; playFromList = async (...a) => {
+  const r = await _pfl(...a);
+  try {
+    const c = window.__playerCtx;
+    if (c) {
+      ctx.s = c.servers[c.sidx]; ctx.t = c.title; ctx.url = vid.currentSrc || ctx.url; ctx.meta = c.meta;
+      api('rpc:set', { details: c.meta?.name || c.title, state: c.title, image: c.meta?.poster }).catch(() => {});
+      if (!applying) send({ t: 'load', s: ctx.s, title: c.title });
+      const saved = LS.get('lumen:pos', {})[ctx.url];
+      if (saved && saved.pos > 20) { vid.currentTime = saved.pos; toast('Resumed at ' + fmt(saved.pos)); }
+    }
+  } catch {}
+  return r;
+};
 new MutationObserver(() => $$('.card').forEach(c => c.tabIndex = 0)).observe($('#view'), { childList: true, subtree: true });
 document.addEventListener('keydown', (e) => { if (!pl.hidden || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return; const m = $('#modal');
   if (!m.hidden) { if (e.key === 'Escape' || e.key === 'Backspace') m.hidden = true; return; }

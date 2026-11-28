@@ -1,6 +1,6 @@
 {
   "name": "lumen-desktop",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Universal streaming desktop client: Stremio addons, Nuvio scrapers, Hikari scrapers, CloudStream repos",
   "main": "src/main.js",
   "scripts": {
@@ -30,12 +30,16 @@
       "node_modules/**/*",
       "src/shaders/**",
       "cloudstream-bridge/**",
-      "hikari-runner/build/install/**"
+      "hikari-runner/build/install/**",
+      "cs-engine/**/*",
+      "jre/**/*"
     ],
     "asarUnpack": [
       "node_modules/webtorrent/**",
       "src/shaders/**",
-      "hikari-runner/**"
+      "hikari-runner/**",
+      "cs-engine/**",
+      "jre/**"
     ],
     "win": {
       "target": [
