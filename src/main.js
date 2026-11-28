@@ -1,0 +1,532 @@
+const { app, BrowserWindow, ipcMain, session, shell } = require('electron');
+const path = require('path'), fs = require('fs'), vm = require('vm');
+const cheerio = require('cheerio');
+
+const dataDir = () => app.getPath('userData');
+const storeFile = () => path.join(dataDir(), 'store.json');
+const DEFAULT = { addons: [], scrapers: [], nuvio: [], cs3: [], settings: { tmdbKey: '' } };
+let store = DEFAULT;
+const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(), 'utf8')); store = { ...DEFAULT, ...saved, settings: { ...DEFAULT.settings, ...(saved.settings || {}) } }; } catch { store = { ...DEFAULT, settings: { ...DEFAULT.settings } }; } for (const k of ['addons', 'scrapers', 'nuvio', 'cs3']) if (!Array.isArray(store[k])) store[k] = []; };
+const save = () => fs.writeFileSync(storeFile(), JSON.stringify(store, null, 2));
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+
+async function http(url, opts = {}) {
+  const r = await fetch(url, { ...opts, headers: { 'User-Agent': UA, ...(opts.headers || {}) }, signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
+  return r;
+}
+const getJson = async (u, o) => (await http(u, o)).json();
+const getText = async (u, o) => (await http(u, o)).text();
+const normBase = (u) => u.trim().replace(/^stremio:\/\//, 'https://').replace(/\/manifest\.json.*$/, '').replace(/\/+$/, '');
+const rawGh = (u) => u.replace(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/?$/, 'https://raw.githubusercontent.com/$1/$2/main');
+
+// ---- Stremio addon protocol ----
+const stremio = {
+  async add(url) {
+    const base = normBase(url), manifest = await getJson(base + '/manifest.json');
+    store.addons = store.addons.filter(a => a.base !== base).concat({ base, manifest }); save(); return store.addons;
+  },
+  catalog: (base, type, id, extra) => getJson(`${base}/catalog/${type}/${id}${extra ? '/' + extra : ''}.json`),
+  meta: (base, type, id) => getJson(`${base}/meta/${type}/${encodeURIComponent(id)}.json`),
+  async streams(type, id) {
+    const jobs = store.addons.filter(a => (a.manifest.resources || []).some(r => (r.name || r) === 'stream')).map(async a => {
+      try { const j = await getJson(`${a.base}/stream/${type}/${encodeURIComponent(id)}.json`); return (j.streams || []).map(s => ({ ...s, source: a.manifest.name })); } catch { return []; }
+    });
+    return (await Promise.all(jobs)).flat();
+  }
+};
+
+// ---- Hikari universal scrapers (JSON rules) ----
+const rule = ($, el, r) => { if (!r) return ''; const [sel, attr] = r.split('@'); const n = sel ? $(el).find(sel).first() : $(el); return attr ? n.attr(attr) || '' : n.text().trim(); };
+const abs = (b, u) => { try { return new URL(u, b).href; } catch { return u; } };
+const hikari = {
+  add(cfg) { const c = typeof cfg === 'string' ? JSON.parse(cfg) : cfg; if (!c.name || !c.baseUrl) throw new Error('Scraper needs name and baseUrl'); store.scrapers = store.scrapers.filter(s => s.name !== c.name).concat(c); save(); return store.scrapers; },
+  hdr: (c) => (c.api && c.api.headers) || { Referer: c.baseUrl },
+  async search(name, q) {
+    const c = store.scrapers.find(s => s.name === name), a = c.api;
+    if (a) { const j = await getJson(`${a.base}${a.searchPath || '/search'}?${a.searchQueryParam || 'query'}=${encodeURIComponent(q)}&${a.searchPageParam || 'page'}=1`, { headers: a.headers }); return (j[a.searchResults || 'results'] || []).map(i => ({ id: String(i.id), name: typeof i.title === 'object' ? i.title.english || i.title.romaji : i.title, poster: i.cover || (i.coverImage || {}).extraLarge || i.bannerImage, type: 'series', src: name })); }
+    const $ = cheerio.load(await getText(abs(c.baseUrl, c.search.url.replace('{query}', encodeURIComponent(q)).replace('{page}', 1)), { headers: hikari.hdr(c) }));
+    return $(c.search.item).map((_, el) => ({ id: abs(c.baseUrl, rule($, el, c.search.href)), name: rule($, el, c.search.title), poster: abs(c.baseUrl, rule($, el, c.search.poster)), type: 'series', src: name })).get();
+  },
+  async episodes(name, id) {
+    const c = store.scrapers.find(s => s.name === name), a = c.api;
+    if (a) { let out = []; for (let p = 1; p <= (a.episodesMaxPages || 30); p++) { const j = await getJson(`${a.base}${(a.episodesPath || '/anime/{id}/episodes').replace('{id}', id)}?${a.episodesPageParam || 'page'}=${p}`, { headers: a.headers }); out = out.concat((j[a.episodesItems || 'episodes'] || []).map(e => ({ id: `${id}|${e[a.episodeNumber || 'number']}`, title: e[a.episodeName || 'title'] || `Episode ${e[a.episodeNumber || 'number']}` }))); if (!j[a.episodesHasNext || 'hasNextPage']) break; } return out; }
+    const e = c.episodes; if (!e) return [{ id, title: 'Play' }];
+    const $ = cheerio.load(await getText(e.url.replace('{href}', id), { headers: hikari.hdr(c) }));
+    return $(e.item).map((_, el) => ({ id: abs(c.baseUrl, rule($, el, e.href)), title: `Episode ${$(el).attr(e.number) || rule($, el, e.number)}` })).get();
+  },
+  async streams(name, id) {
+    const c = store.scrapers.find(s => s.name === name), a = c.api;
+    if (a) { const [aid, ep] = id.split('|'); const out = []; for (const lang of (a.streamsLangs || 'sub,dub').split(',')) { try { const j = await getJson(`${a.base}${(a.streamsPath || '').replace('{id}', aid).replace('{ep}', ep).replace('{lang}', lang)}`, { headers: a.headers }); for (const s of j[a.streamsSources || 'sources'] || []) out.push({ url: s[a.streamsUrl || 'url'], title: `${name} ${lang} ${s[a.streamsQuality || 'quality'] || ''}`, source: name, headers: { ...(j[a.streamsHeaders || 'headers'] || {}), 'User-Agent': UA }, subtitles: (j[a.streamsSubtitles || 'subtitles'] || []).map(t => ({ url: t[a.streamsSubUrl || 'url'], lang: t[a.streamsSubLang || 'lang'] })) }); } catch {} } return out; }
+    const s = c.streams || {}, out = [], seen = new Set();
+    const scan = async (url, depth) => { if (depth > 3 || seen.has(url)) return; seen.add(url); const $ = cheerio.load(await getText(url, { headers: { Referer: c.baseUrl } }).catch(() => ''));
+      for (const k of ['video', 'm3u8']) if (s[k]) { const v = rule($, $.root(), s[k]); if (v) out.push({ url: abs(url, v), title: `${name} (${k})`, source: name, headers: { Referer: url } }); }
+      if (s.iframe) for (const f of $(s.iframe.split('@')[0]).map((_, el) => $(el).attr('src')).get()) await scan(abs(url, f), depth + 1); };
+    await scan(id, 0); return out;
+  }
+};
+
+// ---- Nuvio JS providers (manifest.json + getStreams) ----
+const nodeCrypto = require('crypto');
+const nodeUrl = require('url');
+const nodeQuerystring = require('querystring');
+const nodeBuffer = require('buffer');
+const nodeUtil = require('util');
+const nodePath = require('path');
+const axiosLib = require('axios');
+let CryptoJS = null;
+try { CryptoJS = require('crypto-js'); } catch (e) { console.warn('[Nuvio] crypto-js unavailable:', e.message); }
+let nuvioCheerio = cheerio;
+try { nuvioCheerio = require('cheerio-without-node-native'); } catch {}
+
+const nuvioDir = () => { const d = path.join(dataDir(), 'nuvio'); fs.mkdirSync(d, { recursive: true }); return d; };
+const nuvioFile = (base, id) => {
+  const key = nodeCrypto.createHash('sha256').update(`${base}\n${id}`).digest('hex').slice(0, 20);
+  return path.join(nuvioDir(), `${key}.js`);
+};
+const nuvioLegacyFile = (id) => path.join(nuvioDir(), `${String(id).replace(/[^\w.-]+/g, '_')}.js`);
+const nuvioConfigKey = (base, id) => nodeCrypto.createHash('sha256').update(`${base}\n${id}`).digest('hex').slice(0, 20);
+const nuvioRawRepo = (url) => {
+  const u = String(url || '').trim();
+  const gh = u.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/(?:tree|blob)\/([^/]+)(?:\/(.*))?)?\/?$/i);
+  if (gh) return { github: true, owner: gh[1], repo: gh[2], branch: gh[3] || null, subpath: gh[4] || '' };
+  return { github: false, url: u };
+};
+const nuvioManifestList = (manifest) => Array.isArray(manifest) ? manifest : (manifest?.scrapers || manifest?.providers || manifest?.plugins || []);
+const nuvioTypeAliases = (type) => type === 'series' || type === 'tv' ? ['tv', 'series'] : ['movie'];
+
+const nuvio = {
+  async addRepo(input) {
+    if (!input || !String(input).trim()) throw new Error('Enter a Nuvio repository URL');
+    const parsed = nuvioRawRepo(input);
+    let base, manifest, lastErr;
+    if (parsed.github) {
+      const branches = parsed.branch ? [parsed.branch] : ['main', 'master'];
+      for (const branch of branches) {
+        const root = `https://raw.githubusercontent.com/${parsed.owner}/${parsed.repo}/${branch}`;
+        const candidate = parsed.subpath ? `${root}/${parsed.subpath.replace(/^\/+|\/+$/g, '')}` : root;
+        try {
+          const manifestUrl = /\/manifest\.json(?:\?.*)?$/i.test(candidate) ? candidate : `${candidate.replace(/\/+$/, '')}/manifest.json`;
+          manifest = await getJson(manifestUrl); base = manifestUrl.replace(/\/manifest\.json(?:\?.*)?$/i, ''); break;
+        } catch (e) { lastErr = e; }
+      }
+      if (!manifest) throw lastErr || new Error('Could not load manifest.json from GitHub main or master branch');
+    } else {
+      let raw = parsed.url;
+      if (!/^https?:\/\//i.test(raw)) throw new Error('Repository must be an http(s) or GitHub URL');
+      raw = raw.replace(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i, 'https://raw.githubusercontent.com/$1/$2/$3/$4');
+      const manifestUrl = /\/manifest\.json(?:\?.*)?$/i.test(raw) ? raw : `${raw.replace(/\/+$/, '')}/manifest.json`;
+      manifest = await getJson(manifestUrl); base = manifestUrl.replace(/\/manifest\.json(?:\?.*)?$/i, '');
+    }
+
+    const list = nuvioManifestList(manifest);
+    const scrapers = list.filter(x => x && (x.filename || x.file || x.url)).map(x => {
+      const id = String(x.id || x.name || x.filename || x.file || x.url);
+      const old = store.nuvio.find(r => r.base === base)?.scrapers?.find(sc => sc.id === id);
+      return { ...x, id, name: x.name || id, filename: x.filename || x.file || x.url, repoBase: base, installed: !!(old?.installed && (fs.existsSync(nuvioFile(base, id)) || fs.existsSync(nuvioLegacyFile(id)))) };
+    });
+    if (!scrapers.length) throw new Error('No providers found in manifest.json (expected scrapers, providers, plugins, or an array)');
+    const repoName = (!Array.isArray(manifest) && (manifest.name || manifest.title)) || `${parsed.owner || ''}${parsed.owner ? '/' : ''}${parsed.repo || base}`;
+    store.nuvio = (store.nuvio || []).filter(r => r.base !== base).concat({ base, name: repoName, scrapers });
+    save(); return store.nuvio;
+  },
+
+  async install(base, id) {
+    const repo = (store.nuvio || []).find(r => r.base === base);
+    const scraper = repo?.scrapers?.find(x => x.id === id);
+    if (!scraper) throw new Error('Nuvio provider was not found in this repository');
+    let filename = String(scraper.filename || '').trim();
+    if (!filename) throw new Error('Provider manifest entry has no filename');
+    let scriptUrl;
+    if (/^https?:\/\//i.test(filename)) scriptUrl = filename.replace(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i, 'https://raw.githubusercontent.com/$1/$2/$3/$4');
+    else scriptUrl = `${base.replace(/\/+$/, '')}/${filename.replace(/^\/+/, '')}`;
+    const code = await getText(scriptUrl);
+    if (!code || !/\S/.test(code)) throw new Error(`Provider file is empty: ${scriptUrl}`);
+    // Fail early on malformed JavaScript instead of marking a broken provider installed.
+    new vm.Script(code, { filename: `${scraper.name || id}.js` });
+    const target = nuvioFile(base, id), temp = `${target}.tmp`;
+    fs.writeFileSync(temp, code, 'utf8'); fs.renameSync(temp, target);
+    scraper.installed = true; scraper.installedAt = Date.now(); scraper.sourceUrl = scriptUrl;
+    save(); return store.nuvio;
+  },
+
+  async uninstall(base, id) {
+    const repo = (store.nuvio || []).find(r => r.base === base), scraper = repo?.scrapers?.find(x => x.id === id);
+    if (!scraper) throw new Error('Nuvio provider was not found');
+    scraper.installed = false;
+    try { fs.unlinkSync(nuvioFile(base, id)); } catch {}
+    // Migrate/clean files created by the previous ID-only storage implementation.
+    try { if (!store.nuvio.some(r => r.base !== base && r.scrapers?.some(x => x.id === id && x.installed))) fs.unlinkSync(nuvioLegacyFile(id)); } catch {}
+    save(); return store.nuvio;
+  },
+
+  async run(base, scraper, tmdbId, type, season, episode) {
+    const id = scraper.id;
+    let file = nuvioFile(base, id);
+    // Backward compatibility for providers installed by older Lumen builds.
+    if (!fs.existsSync(file) && fs.existsSync(nuvioLegacyFile(id))) file = nuvioLegacyFile(id);
+    if (!fs.existsSync(file)) throw new Error('Provider source is missing; uninstall and reinstall it');
+    const code = fs.readFileSync(file, 'utf8');
+    const mod = { exports: {} };
+    const providerAxios = axiosLib.create({ timeout: 25000, headers: { 'User-Agent': UA } });
+    providerAxios.create = (config = {}) => axiosLib.create({ timeout: 25000, ...config, headers: { 'User-Agent': UA, ...(config.headers || {}) } });
+    const wrappedFetch = (input, options = {}) => {
+      const headers = new Headers(options.headers || {});
+      if (!headers.has('User-Agent')) headers.set('User-Agent', UA);
+      const signal = options.signal || AbortSignal.timeout(25000);
+      return fetch(input, { ...options, headers, signal });
+    };
+    const safeRequire = (name) => {
+      switch (name) {
+        case 'cheerio': case 'cheerio-without-node-native': case 'react-native-cheerio': return nuvioCheerio;
+        case 'crypto-js': if (CryptoJS) return CryptoJS; throw new Error('crypto-js is unavailable; install Lumen dependencies again');
+        case 'axios': return providerAxios;
+        case 'crypto': case 'node:crypto': return nodeCrypto;
+        case 'url': case 'node:url': return nodeUrl;
+        case 'querystring': case 'node:querystring': return nodeQuerystring;
+        case 'buffer': case 'node:buffer': return nodeBuffer;
+        case 'util': case 'node:util': return nodeUtil;
+        case 'path': case 'node:path': return nodePath;
+        case 'assert': case 'node:assert': return require('assert');
+        case 'stream': case 'node:stream': return require('stream');
+        case 'events': case 'node:events': return require('events');
+        default: throw new Error(`Nuvio provider requested unsupported module: ${name}`);
+      }
+    };
+    const sandbox = {
+      module: mod, exports: mod.exports, console,
+      fetch: wrappedFetch, URL, URLSearchParams, Headers, Request, Response, FormData,
+      crypto: globalThis.crypto, Buffer: nodeBuffer.Buffer, atob, btoa,
+      TextEncoder, TextDecoder, AbortController, AbortSignal,
+      setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate, queueMicrotask,
+      Promise, JSON, Math, Date, RegExp, Map, Set, WeakMap, WeakSet,
+      cheerio: nuvioCheerio, CryptoJS, require: safeRequire,
+      process: { platform: process.platform, version: process.version, env: {}, nextTick: process.nextTick.bind(process) },
+    };
+    sandbox.global = sandbox; sandbox.globalThis = sandbox; sandbox.self = sandbox; sandbox.window = sandbox;
+    const context = vm.createContext(sandbox, { name: `nuvio:${id}` });
+    vm.runInContext(code, context, { timeout: 10000, filename: `${id}.js` });
+    const exported = mod.exports;
+    const fn = (typeof exported === 'function' ? exported : null)
+      || exported?.getStreams || exported?.default?.getStreams
+      || (typeof exported?.default === 'function' ? exported.default : null)
+      || sandbox.getStreams;
+    if (typeof fn !== 'function') throw new Error('Provider does not export a getStreams function');
+    const cfgs = store.settings?.nuvioConfig || {};
+    const userCfg = cfgs[nuvioConfigKey(base, id)] || cfgs[id] || scraper.settings || {};
+    let timer;
+    const result = await Promise.race([
+      Promise.resolve().then(() => fn(String(tmdbId), type, season, episode, userCfg)),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Provider timed out after 30 seconds')), 30000); }),
+    ]).finally(() => clearTimeout(timer));
+    const rows = Array.isArray(result) ? result : (Array.isArray(result?.streams) ? result.streams : []);
+    return rows.filter(Boolean).map(stream => {
+      const headers = stream.headers || stream.behaviorHints?.proxyHeaders?.request || {};
+      const subtitles = (Array.isArray(stream.subtitles) ? stream.subtitles : []).map(sub => ({
+        url: sub.url || sub.file, lang: sub.lang || sub.language || sub.label || sub.name || 'Subtitle',
+        language: sub.language || sub.lang || sub.label || sub.name || 'Subtitle', headers: sub.headers,
+      })).filter(sub => sub.url);
+      return {
+        ...stream, url: stream.url || stream.streamUrl || stream.link,
+        title: stream.title || [stream.name, stream.quality].filter(Boolean).join(' · ') || scraper.name || id,
+        name: stream.name || scraper.name || id, source: `Nuvio · ${scraper.name || id}`,
+        headers, subtitles, quality: stream.quality,
+        infoHash: stream.infoHash, fileIdx: stream.fileIdx, sources: stream.sources,
+        externalUrl: stream.externalUrl, behaviorHints: stream.behaviorHints,
+      };
+    }).filter(stream => stream.url || stream.infoHash || stream.externalUrl);
+  },
+
+  getSettings(base, id) {
+    const cfgs = store.settings?.nuvioConfig || {};
+    return cfgs[nuvioConfigKey(base, id)] || cfgs[id] || {};
+  },
+  setSettings(base, id, value) {
+    const repo = (store.nuvio || []).find(r => r.base === base);
+    if (!repo?.scrapers?.some(sc => sc.id === id)) throw new Error('Nuvio provider was not found');
+    const config = typeof value === 'string' ? JSON.parse(value || '{}') : value;
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Provider settings must be a JSON object');
+    store.settings = { ...(store.settings || {}), nuvioConfig: { ...(store.settings?.nuvioConfig || {}), [nuvioConfigKey(base, id)]: config } };
+    save(); return config;
+  },
+
+  async tmdbFor(rawId, type) {
+    if (/^tmdb:/i.test(rawId)) return rawId.slice(5).split(':')[0];
+    if (/^\d+$/.test(rawId)) return rawId;
+    const key = store.settings?.tmdbKey;
+    if (!key) throw new Error('Add a TMDB v3 API key in Settings to convert IMDb IDs; tmdb:<id> IDs work without it');
+    const j = await getJson(`https://api.themoviedb.org/3/find/${encodeURIComponent(rawId)}?external_source=imdb_id&api_key=${encodeURIComponent(key)}`);
+    const rows = (type === 'movie' ? j.movie_results : j.tv_results) || [];
+    if (!rows[0]) throw new Error(`TMDB could not resolve IMDb ID ${rawId}`);
+    return String(rows[0].id);
+  },
+
+  async streams(type, rawId) {
+    const parts = String(rawId || '').split(':');
+    const isTmdb = /^tmdb$/i.test(parts[0]);
+    const rawBaseId = isTmdb ? `tmdb:${parts[1]}` : parts[0];
+    const season = isTmdb ? parts[2] : parts[1], episode = isTmdb ? parts[3] : parts[2];
+    const aliases = nuvioTypeAliases(type);
+    const active = (store.nuvio || []).flatMap(repo => (repo.scrapers || [])
+      .filter(sc => sc.installed && (!Array.isArray(sc.supportedTypes) || !sc.supportedTypes.length || sc.supportedTypes.some(t => aliases.includes(String(t).toLowerCase()))))
+      .map(sc => ({ repo, sc })));
+    if (!active.length) return [];
+    let tmdbId;
+    try { tmdbId = await nuvio.tmdbFor(rawBaseId, type === 'movie' ? 'movie' : 'tv'); }
+    catch (e) { return [{ error: `Nuvio: ${e.message}` }]; }
+    const providerType = type === 'movie' ? 'movie' : 'tv';
+    const results = await Promise.all(active.map(async ({ repo, sc }) => {
+      try { return await nuvio.run(repo.base, sc, tmdbId, providerType, season ? Number(season) : undefined, episode ? Number(episode) : undefined); }
+      catch (e) { console.error(`[Nuvio] ${sc.name || sc.id}:`, e); return [{ error: `${sc.name || sc.id}: ${e.message}` }]; }
+    }));
+    return results.flat();
+  }
+};
+
+// ---- CloudStream repos (browse + download; .cs3 are Android DEX and need a JVM/Android runtime) ----
+const cs3 = {
+  async addRepo(url) {
+    let u = rawGh(url.trim()); if (!u.endsWith('.json')) u = u.replace(/\/+$/, '') + '/repo.json';
+    const repo = await getJson(u); let plugins = repo.plugins || [];
+    for (const l of repo.pluginLists || []) plugins = plugins.concat(await getJson(l));
+    store.cs3 = store.cs3.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, plugins: plugins.map(p => ({ name: p.name, internalName: p.internalName, url: p.url, version: p.version, description: p.description, authors: p.authors, iconUrl: p.iconUrl, tvTypes: p.tvTypes, installed: false })) }); save(); return store.cs3;
+  },
+  async install(repoUrl, name) {
+    const p = store.cs3.find(r => r.url === repoUrl).plugins.find(x => x.name === name); const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${p.internalName || p.name}.cs3`), Buffer.from(await (await http(p.url)).arrayBuffer())); p.installed = true; save(); return store.cs3;
+  }
+};
+
+// ---- Player header injection ----
+const streamHeaders = new Map();
+function setupHeaders() {
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (d, cb) => {
+    try { const h = streamHeaders.get(new URL(d.url).origin); if (h) Object.assign(d.requestHeaders, h); } catch {}
+    cb({ requestHeaders: d.requestHeaders });
+  });
+}
+
+const handlers = {
+  'store:get': () => store,
+  'settings:set': (s) => { store.settings = { ...store.settings, ...s }; save(); return store.settings; },
+  'remove': (kind, key) => { const k = { addon: ['addons', 'base'], scraper: ['scrapers', 'name'], nuvio: ['nuvio', 'base'], cs3: ['cs3', 'url'], hikari: ['hikari', 'url'] }[kind]; if (!k) throw new Error('Unknown item type: ' + kind); store[k[0]] = (store[k[0]] || []).filter(x => x[k[1]] !== key); save(); return store; },
+  'stremio:add': stremio.add, 'stremio:catalog': stremio.catalog, 'stremio:meta': stremio.meta, 'stremio:streams': stremio.streams,
+  'hikari:add': hikari.add, 'hikari:search': hikari.search, 'hikari:episodes': hikari.episodes, 'hikari:streams': hikari.streams,
+  'nuvio:add': nuvio.addRepo, 'nuvio:install': nuvio.install, 'nuvio:uninstall': nuvio.uninstall, 'nuvio:streams': nuvio.streams, 'nuvio:settings:get': nuvio.getSettings, 'nuvio:settings:set': nuvio.setSettings,
+  'cs3:add': cs3.addRepo, 'cs3:install': cs3.install,
+  'player:headers': (url, headers) => { try { streamHeaders.set(new URL(url).origin, headers || {}); } catch {} return true; },
+  'open:external': (u) => shell.openExternal(u),
+};
+
+app.whenReady().then(async () => {
+  load();
+  if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} }
+  for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, async (_, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (e) { return { ok: false, error: e.message }; } });
+  setupHeaders();
+  const win = new BrowserWindow({ width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#07080b', titleBarStyle: 'hidden', titleBarOverlay: { color: '#07080b', symbolColor: '#e8eaf0', height: 40 }, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
+  win.setMenuBarVisibility(false); win.loadFile(path.join(__dirname, 'index.html'));
+});
+app.on('window-all-closed', () => app.quit());
+
+// ---- Torrent engine (WebTorrent -> local HTTP stream) ----
+let wt = null, wtServer = null;
+handlers['torrent:start'] = async (infoHash, fileIdx, trackers) => {
+  if (!wt) { const { default: WebTorrent } = await import('webtorrent'); wt = new WebTorrent(); wtServer = wt.createServer(); await new Promise(r => wtServer.listen(0, '127.0.0.1', r)); }
+  const magnet = `magnet:?xt=urn:btih:${infoHash}` + (trackers || []).map(t => '&tr=' + encodeURIComponent(t)).join('');
+  const torrent = wt.get(infoHash) || await new Promise((res, rej) => { const t = wt.add(magnet, { path: path.join(app.getPath('temp'), 'lumen-torrents') }); t.once('ready', () => res(t)); t.once('error', rej); setTimeout(() => rej(new Error('Torrent metadata timed out (no peers?)')), 45000); });
+  const vids = torrent.files.filter(f => /\.(mp4|mkv|webm|avi|mov|m4v)$/i.test(f.name));
+  const file = (fileIdx != null && torrent.files[fileIdx]) || vids.sort((a, b) => b.length - a.length)[0];
+  if (!file) throw new Error('No video file in torrent');
+  return { url: file.streamURL, name: file.name };
+};
+handlers['torrent:stats'] = () => wt ? { down: wt.downloadSpeed, peers: wt.torrents.reduce((n, t) => n + t.numPeers, 0) } : null;
+app.on('before-quit', () => { try { wt && wt.destroy(); } catch {} });
+
+// ---- CORS for media (enables audio processing + seek previews), mpv, filler, Discord RPC, watch party, CloudStream bridge ----
+const { spawn } = require('child_process'), os = require('os');
+app.whenReady().then(() => session.defaultSession.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (d, cb) => {
+  const h = { ...d.responseHeaders }; for (const k of Object.keys(h)) if (/^access-control-allow-/i.test(k)) delete h[k];
+  h['Access-Control-Allow-Origin'] = ['*']; h['Access-Control-Allow-Headers'] = ['*']; h['Access-Control-Allow-Methods'] = ['*']; cb({ responseHeaders: h });
+}));
+handlers['mpv:play'] = (o) => {
+  const st = store.settings, sh = path.join(__dirname, 'shaders').replace('app.asar', 'app.asar.unpacked'), sep = process.platform === 'win32' ? ';' : ':';
+  const S = (n) => path.join(sh, n + '.glsl'), args = [o.url, '--force-media-title=' + (o.title || 'Lumen'), '--start=' + Math.floor(o.pos || 0), '--keep-open=yes'];
+  for (const [k, v] of Object.entries(o.headers || {})) { if (k && v != null) args.push(`--http-header-fields-append=${String(k).replace(/[\r\n]/g, '')}: ${String(v).replace(/[\r\n]/g, '')}`); }
+  for (const s of o.subs || []) args.push('--sub-file=' + s);
+  const mode = st.anime4k || 'off';
+  if (mode === 'fast') args.push('--glsl-shaders=' + ['Anime4K_Clamp_Highlights', 'Anime4K_Restore_CNN_S', 'Anime4K_Upscale_CNN_x2_S'].map(S).join(sep));
+  if (mode === 'hq') args.push('--glsl-shaders=' + ['Anime4K_Clamp_Highlights', 'Anime4K_Restore_CNN_M', 'Anime4K_Upscale_CNN_x2_M', 'Anime4K_AutoDownscalePre_x2', 'Anime4K_AutoDownscalePre_x4', 'Anime4K_Upscale_CNN_x2_S'].map(S).join(sep));
+  if (st.interp) args.push('--interpolation', '--video-sync=display-resample', '--tscale=oversample');
+  const p = spawn(st.mpvPath || 'mpv', args, { detached: true, stdio: 'ignore' });
+  return new Promise((res, rej) => { p.on('error', () => rej(new Error('mpv not found. Install mpv or set its path in Settings.'))); p.on('spawn', () => { p.unref(); res(true); }); });
+};
+handlers['filler:get'] = async (title) => {
+  const slug = title.toLowerCase().replace(/[^a-z0-9 ]/g, '').trim().replace(/\s+/g, '-'), $ = cheerio.load(await getText('https://www.animefillerlist.com/shows/' + slug));
+  const out = { filler: [], mixed: [] };
+  $('tr').each((_, tr) => { const c = $(tr).attr('class') || '', n = parseInt($(tr).find('td.Number').text(), 10); if (!n) return; if (/mixed/.test(c)) out.mixed.push(n); else if (/filler/.test(c)) out.filler.push(n); });
+  return out;
+};
+let rpc = null;
+handlers['rpc:set'] = async (a) => {
+  const id = store.settings.discordId; if (!id) return false;
+  try { if (!rpc) { const R = require('discord-rpc'); rpc = new R.Client({ transport: 'ipc' }); await rpc.login({ clientId: id }); }
+    if (!a) return rpc.clearActivity(); await rpc.setActivity({ details: a.details, state: a.state, startTimestamp: new Date(), largeImageKey: a.image, instance: false }); } catch { rpc = null; } return true;
+};
+let party = null;
+handlers['party:host'] = () => {
+  if (party) party.close(); const { WebSocketServer } = require('ws'); party = new WebSocketServer({ port: 8787 });
+  party.on('connection', (c) => c.on('message', (m) => party.clients.forEach(o => o !== c && o.readyState === 1 && o.send(m.toString()))));
+  return { port: 8787, ips: Object.values(os.networkInterfaces()).flat().filter(i => i.family === 'IPv4' && !i.internal).map(i => i.address) };
+};
+handlers['cs3:launch'] = (p) => { if (!p) throw new Error('Set the CloudStream Desktop path in Settings'); const c = spawn(p, [], { detached: true, stdio: 'ignore' }); c.on('error', () => {}); c.unref(); return true; };
+handlers['cs3:folder'] = () => shell.openPath(path.join(dataDir(), 'cs3'));
+
+// ---- CloudStream JVM engine (headless bridge from cloudstream-desktop-unofficial) ----
+let csProc = null, csSeq = 0, csBuf = '', csErr = '', csProviders = [];
+const csPend = new Map();
+const csCall = (op, payload = {}, timeout = 90000) => new Promise((resolve, reject) => {
+  if (!csProc) return reject(new Error('CloudStream engine is not running. Start it in Extensions.'));
+  const id = ++csSeq, t = setTimeout(() => { csPend.delete(id); reject(new Error(`CloudStream engine timed out (${op})`)); }, timeout);
+  csPend.set(id, { resolve, reject, t });
+  try { csProc.stdin.write(JSON.stringify({ id, op, ...payload }) + '\n'); } catch (e) { clearTimeout(t); csPend.delete(id); reject(e); }
+});
+async function csStart() {
+  if (csProc) return csProviders;
+  const st = store.settings, repo = st.csRepo;
+  if (!repo) throw new Error('Set the CloudStream Desktop repo folder first');
+  const args = path.join(repo, 'desktop-app', 'build', 'lumen-bridge.args');
+  if (!fs.existsSync(args)) throw new Error('Engine not built yet. In that repo run: ./gradlew desktop-app:writeBridgeArgs');
+  csErr = ''; csBuf = '';
+  const p = spawn(st.javaPath || 'java', ['@' + args], { cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] }); csProc = p;
+  p.stdout.setEncoding('utf8');
+  p.stdout.on('data', (d) => { csBuf += d; let i; while ((i = csBuf.indexOf('\n')) >= 0) { const line = csBuf.slice(0, i); csBuf = csBuf.slice(i + 1);
+    try { const m = JSON.parse(line), w = csPend.get(m.id); if (w) { clearTimeout(w.t); csPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } catch {} } });
+  p.stderr.on('data', (d) => { csErr = (csErr + d).slice(-4000); });
+  p.on('error', (e) => { csErr = e.message; });
+  p.on('exit', () => { csProc = null; csProviders = []; for (const w of csPend.values()) { clearTimeout(w.t); w.reject(new Error('CloudStream engine stopped. ' + csErr.split('\n').filter(Boolean).slice(-2).join(' '))); } csPend.clear(); });
+  try { await csCall('ping', {}, 90000); } catch (e) { try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
+  const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
+  for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.cs3'))) { try { csProviders = await csCall('plugin', { path: path.join(dir, f), trust: !!st.csTrust }, 120000); } catch (e) { console.warn('cs3 load failed', f, e.message); } }
+  csProviders = await csCall('providers').catch(() => csProviders);
+  return csProviders;
+}
+const csItem = (provider) => (t) => { const j = t.json || {}; return { id: j.url, name: j.name, poster: j.posterUrl, type: /movie/i.test(j.type || '') ? 'movie' : 'series', releaseInfo: provider, src: 'cs:' + provider }; };
+handlers['cs:start'] = csStart;
+handlers['cs:stop'] = () => { if (csProc) csProc.kill(); return true; };
+handlers['cs:status'] = () => ({ running: !!csProc, providers: csProviders, err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
+handlers['cs:search'] = async (provider, q) => (await csCall('search', { provider, query: q, page: 1 })).map(csItem(provider));
+handlers['cs:main'] = async (provider, name, data, horiz) => (await csCall('main', { provider, page: 1, name, data, horizontalImages: !!horiz })).map(r => ({ name: r.name, items: r.list.map(csItem(provider)) }));
+handlers['cs:details'] = async (provider, url) => {
+  const d = await csCall('details', { provider, url }); if (!d) throw new Error('Provider returned no details'); const j = d.json || {}; let list = [];
+  if (Array.isArray(j.episodes)) list = j.episodes; else if (j.episodes && typeof j.episodes === 'object') for (const [k, v] of Object.entries(j.episodes)) list.push(...(v || []).map(e => ({ ...e, _dub: k })));
+  const eps = list.map(e => ({ id: e.data, title: `${e.season != null ? 'S' + e.season : ''}${e.episode != null ? 'E' + e.episode : ''} ${e.name || ''}${e._dub ? ' · ' + e._dub : ''}`.trim() || 'Episode' }));
+  if (!eps.length && j.dataUrl) eps.push({ id: j.dataUrl, title: j.name });
+  return { meta: { name: j.name, poster: j.posterUrl, description: j.plot, year: j.year, genres: j.tags || [], type: /movie/i.test(j.type || '') ? 'movie' : 'series' }, eps };
+};
+handlers['cs:links'] = async (provider, data) => {
+  const r = await csCall('links', { provider, data }, 120000), subs = (r.subs || []).map(s => ({ url: s.url, lang: s.lang || 'Sub' }));
+  return (r.links || []).map(l => ({ url: l.url, title: `${l.name || l.source || provider}${l.quality > 0 ? ' · ' + l.quality + 'p' : ''}`, source: 'CloudStream · ' + provider, headers: { ...(l.headers || {}), ...(l.referer ? { Referer: l.referer } : {}) }, subtitles: subs }));
+};
+const _csi = handlers['cs3:install'];
+handlers['cs3:install'] = async (repoUrl, name) => {
+  const r = await _csi(repoUrl, name);
+  if (csProc) { const p = store.cs3.find(x => x.url === repoUrl).plugins.find(x => x.name === name);
+    try { csProviders = await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000); } catch (e) { throw new Error('Downloaded, but the engine could not load it: ' + e.message); } }
+  return r;
+};
+handlers['store:get'] = () => ({ ...store, csProviders, hkProviders, hikari: store.hikari || [] });
+app.whenReady().then(() => { if (store.settings.csAuto && store.settings.csRepo) csStart().catch(() => {}); });
+app.on('before-quit', () => { try { csProc && csProc.kill(); } catch {} });
+
+// ---- Hikari extension host (.jar extensions via the standalone hikari-runner) ----
+let hkProc = null, hkSeq = 0, hkBuf = '', hkErr = '', hkProviders = [], hkErrors = [];
+const hkPend = new Map(), hkMedia = new Map(), hkEps = new Map();
+const keep = (m, k, v) => { m.set(k, v); if (m.size > 4000) m.delete(m.keys().next().value); };
+const hkCall = (op, payload = {}, timeout = 120000) => new Promise((resolve, reject) => {
+  if (!hkProc) return reject(new Error('Hikari engine is not running. Start it in Extensions.'));
+  const id = ++hkSeq, t = setTimeout(() => { hkPend.delete(id); reject(new Error(`Hikari engine timed out (${op})`)); }, timeout);
+  hkPend.set(id, { resolve, reject, t });
+  try { hkProc.stdin.write(JSON.stringify({ id, op, ...payload }) + '\n'); } catch (e) { clearTimeout(t); hkPend.delete(id); reject(e); }
+});
+const mkRe = (p) => { try { return p.startsWith('(?i)') ? new RegExp(p.slice(4), 'i') : new RegExp(p); } catch { return /$^/; } };
+// Hidden browser window: loads a page, returns requests matching the extension's capture regex (replaces Android WebView).
+function wvCapture(m) {
+  const ses = session.fromPartition('wv' + m.cid), main = mkRe(m.pattern), extras = (m.additional || []).map(mkRe), hits = [];
+  const win = new BrowserWindow({ show: false, width: 1280, height: 800, webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+  win.webContents.setAudioMuted(true);
+  return new Promise((resolve) => {
+    let done = false; const finish = () => { if (done) return; done = true; clearTimeout(t); try { win.destroy(); } catch {} resolve(hits); };
+    const t = setTimeout(finish, m.timeout || 60000);
+    ses.webRequest.onBeforeSendHeaders({ urls: ['*://*/*'] }, (d, cb) => {
+      cb({ requestHeaders: d.requestHeaders });
+      const isMain = main.test(d.url), isExtra = !isMain && extras.some(r => r.test(d.url));
+      if (isMain || isExtra) { hits.push({ url: d.url, headers: d.requestHeaders, main: isMain }); if (isMain) setTimeout(finish, 800); }
+    });
+    win.webContents.on('did-finish-load', () => { if (m.script) win.webContents.executeJavaScript(m.script).catch(() => {}); });
+    win.loadURL(m.url, { httpReferrer: m.referer || undefined, userAgent: m.ua || undefined }).catch(() => {});
+  });
+}
+const hkJarDir = () => { const d = path.join(dataDir(), 'hikari'); fs.mkdirSync(d, { recursive: true }); return d; };
+const hkJarFile = (name) => path.join(hkJarDir(), name.replace(/[^\w.-]+/g, '_') + '.jar');
+async function hkLoadJar(file) {
+  const r = await hkCall('load', { path: file }, 120000); hkProviders = r.providers;
+  hkErrors = hkErrors.concat(r.errors || []).slice(-30); return r;
+}
+async function hkStart() {
+  if (hkProc) return hkProviders;
+  const st = store.settings;
+  const lib = (st.hikariLib || path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')).replace('app.asar', 'app.asar.unpacked');
+  if (!fs.existsSync(lib)) throw new Error('Runner not built. In the hikari-runner folder run: ./gradlew installDist');
+  hkErr = ''; hkBuf = ''; hkErrors = [];
+  const p = spawn(st.javaPath || 'java', ['-Xmx768m', '-cp', path.join(lib, '*'), 'com.hikari.runner.HikariRunnerMain'], { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
+  p.stdout.setEncoding('utf8');
+  p.stdout.on('data', (d) => { hkBuf += d; let i; while ((i = hkBuf.indexOf('\n')) >= 0) { const line = hkBuf.slice(0, i); hkBuf = hkBuf.slice(i + 1); let m; try { m = JSON.parse(line); } catch { continue; }
+    if (m.cb === 'webview') { const reply = (results) => { try { p.stdin.write(JSON.stringify({ op: 'cbresult', cid: m.cid, results }) + '\n'); } catch {} }; wvCapture(m).then(reply).catch(() => reply([])); continue; }
+    const w = hkPend.get(m.id); if (w) { clearTimeout(w.t); hkPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } });
+  p.stderr.on('data', (d) => { hkErr = (hkErr + d).slice(-4000); });
+  p.on('error', (e) => { hkErr = e.message; });
+  p.on('exit', () => { hkProc = null; hkProviders = []; for (const w of hkPend.values()) { clearTimeout(w.t); w.reject(new Error('Hikari engine stopped. ' + hkErr.split('\n').filter(Boolean).slice(-2).join(' '))); } hkPend.clear(); });
+  try { await hkCall('ping', {}, 60000); } catch (e) { try { p.kill(); } catch {} throw new Error('Hikari engine failed to start: ' + (hkErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
+  for (const f of fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar'))) { try { await hkLoadJar(path.join(hkJarDir(), f)); } catch (e) { hkErrors.push(f + ': ' + e.message); } }
+  return hkProviders;
+}
+const hkItem = (provider) => (m) => { keep(hkMedia, provider + '|' + m.id, m); return { id: m.id, name: m.title, poster: m.posterUrl, type: m.type === 'MOVIE' ? 'movie' : 'series', releaseInfo: m.year || provider, src: 'hk:' + provider }; };
+handlers['hk:start'] = hkStart;
+handlers['hk:stop'] = () => { if (hkProc) hkProc.kill(); return true; };
+handlers['hk:status'] = () => ({ running: !!hkProc, providers: hkProviders, errors: hkErrors, err: hkErr.split('\n').filter(Boolean).slice(-3).join(' ') });
+handlers['hk:add'] = async (url) => {
+  let u = url.trim(); const gh = u.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)\/?$/);
+  if (gh) u = `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/builds/repo-desktop.json`;
+  const repo = await getJson(u); store.hikari = store.hikari || [];
+  const plugins = (repo.plugins || []).filter(p => p.url && !/\.cs3$/i.test(p.url)).map(p => ({ name: p.name, url: p.url.replace(/\.hiki$/i, '.jar'), version: p.version, tvTypes: p.tvTypes, installed: fs.existsSync(hkJarFile(p.name)) }));
+  store.hikari = store.hikari.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, plugins }); save(); return store.hikari;
+};
+handlers['hk:install'] = async (repoUrl, name) => {
+  const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name);
+  fs.writeFileSync(hkJarFile(name), Buffer.from(await (await http(p.url)).arrayBuffer())); p.installed = true; save();
+  if (hkProc) { const r = await hkLoadJar(hkJarFile(name)); if (!r.loaded) throw new Error('Downloaded, but no provider could load: ' + (r.errors || []).join('; ').slice(0, 300)); }
+  return store.hikari;
+};
+handlers['hk:uninstall'] = async (repoUrl, name) => { try { fs.unlinkSync(hkJarFile(name)); } catch {} const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name); p.installed = false; save(); return store.hikari; };
+const _rm = handlers['remove'];
+handlers['remove'] = (kind, key) => { if (kind === 'hikari') { store.hikari = (store.hikari || []).filter(r => r.url !== key); save(); return store; } return _rm(kind, key); };
+handlers['hk:catalog'] = async (provider, catalogId, page) => (await hkCall('catalog', { provider, catalogId, page: page || 1 })).map(hkItem(provider));
+handlers['hk:search'] = async (provider, q) => (await hkCall('search', { provider, query: q, page: 1 })).map(hkItem(provider));
+handlers['hk:details'] = async (provider, mediaId) => {
+  const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };
+  const meta = await hkCall('meta', { provider, media: m }); keep(hkMedia, provider + '|' + mediaId, meta);
+  const eps = await hkCall('episodes', { provider, media: meta });
+  const list = (eps || []).map(e => { const eid = `${e.season}:${e.number}:${e.id}`; keep(hkEps, `${provider}|${mediaId}|${eid}`, e); return { id: eid, title: `S${e.season}E${e.number}${e.name ? ' · ' + e.name : ''}` }; });
+  if (!list.length) list.push({ id: '__single__', title: meta.title || 'Play' });
+  return { meta: { name: meta.title, poster: meta.posterUrl, description: meta.overview, year: meta.year, genres: meta.genres || [], type: meta.type === 'MOVIE' ? 'movie' : 'series' }, eps: list };
+};
+handlers['hk:streams'] = async (provider, mediaId, eid) => {
+  const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };
+  const ep = eid && eid !== '__single__' ? hkEps.get(`${provider}|${mediaId}|${eid}`) : null;
+  const res = await hkCall('streams', { provider, media: m, episode: ep || undefined });
+  return res.map(s => { const o = { title: s.name + (s.isMpd ? ' (DASH – use mpv)' : ''), source: 'Hikari · ' + provider, headers: s.headers, subtitles: s.subtitles };
+    if (s.ytId) o.externalUrl = 'https://www.youtube.com/watch?v=' + s.ytId; else if (s.isTorrent || s.infoHash) { o.infoHash = s.infoHash; o.fileIdx = s.fileIdx; o.sources = (s.trackers || []).map(t => 'tracker:' + t); }
+    else if (s.externalUrl) o.externalUrl = s.url; else o.url = s.url; return o; });
+};
+app.whenReady().then(() => { if (store.settings.hkAuto) hkStart().catch(() => {}); });
+app.on('before-quit', () => { try { hkProc && hkProc.kill(); } catch {} });

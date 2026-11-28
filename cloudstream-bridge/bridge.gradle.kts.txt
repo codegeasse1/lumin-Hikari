@@ -1,0 +1,17 @@
+
+// ---- Lumen bridge: writes the java argfile Lumen uses to launch the headless engine ----
+tasks.register("writeBridgeArgs") {
+    group = "lumen"
+    description = "Writes build/lumen-bridge.args so the Lumen desktop app can start the headless CloudStream engine."
+    val cpFiles = sourceSets["main"].runtimeClasspath
+    dependsOn(cpFiles)
+    val outFile = layout.buildDirectory.file("lumen-bridge.args")
+    doLast {
+        val cp = cpFiles.asPath.replace("\\", "\\\\")
+        outFile.get().asFile.writeText(
+            "-Xmx1g\n-Djava.security.manager=allow\n-Djava.awt.headless=true\n-Dfile.encoding=UTF-8\n" +
+                "-cp \"$cp\"\ncom.lagradost.cloudstream3.desktop.bridge.LumenBridgeMain\n",
+        )
+        println("Wrote ${outFile.get().asFile}")
+    }
+}
