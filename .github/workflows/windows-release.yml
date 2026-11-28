@@ -25,13 +25,29 @@ jobs:
         working-directory: hikari-runner
         run: .\gradlew.bat installDist
       - name: Build Windows installers (exe + msi)
-        run: npx electron-builder --win
+        run: |
+          npx electron-builder --win > build-win.log 2>&1
+          $code = $LASTEXITCODE
+          Get-Content build-win.log -Tail 60
+          exit $code
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Exfiltrate build log on failure
+        if: failure()
+        run: |
+          git config user.name "ci-log"
+          git config user.email "ci-log@local"
+          git checkout --orphan ci-logs 2>$null
+          git rm -rf . 2>$null | Out-Null
+          Copy-Item build-win.log ./ -ErrorAction SilentlyContinue
+          git add build-win.log
+          git commit -m "build log" 2>$null
+          git push origin ci-logs --force
       - name: List dist
         if: always()
         run: Get-ChildItem -Recurse dist | Select-Object FullName, Length
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: windows-installers
           path: |
