@@ -111,7 +111,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          $files = @(Get-ChildItem -Path "dist" -Recurse -File -Include "*.exe","*.msi" | Select-Object -ExpandProperty FullName)
+          $files = @(Get-ChildItem -Path "dist" -File -Include "*.exe","*.msi" | Where-Object { $_.Name -like "lumin-Hikari-*" } | Select-Object -ExpandProperty FullName)
           if ($files.Count -eq 0) { Write-Error "No installers built"; exit 1 }
           gh release create $tag @files --repo "$env:GITHUB_REPOSITORY" --title "lumin-Hikari $tag" --notes "Windows installers (exe + msi) built from $tag." 2>$null
           if ($LASTEXITCODE -ne 0) { gh release upload $tag @files --repo "$env:GITHUB_REPOSITORY" --clobber }
