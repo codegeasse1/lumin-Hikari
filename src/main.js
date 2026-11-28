@@ -171,7 +171,7 @@ const nuvio = {
     });
     if (!scrapers.length) throw new Error('No providers found in manifest.json (expected scrapers, providers, plugins, or an array)');
     const repoName = (!Array.isArray(manifest) && (manifest.name || manifest.title)) || `${parsed.owner || ''}${parsed.owner ? '/' : ''}${parsed.repo || base}`;
-    store.nuvio = (store.nuvio || []).filter(r => r.base !== base).concat({ base, name: repoName, scrapers });
+    store.nuvio = (store.nuvio || []).filter(r => r.base !== base).concat({ base, name: repoName, icon: (!Array.isArray(manifest) && (manifest.icon || manifest.logo || manifest.iconUrl)) || null, scrapers });
     save(); return store.nuvio;
   },
 
@@ -334,7 +334,7 @@ const cs3 = {
     const repo = await getJson(u); let plugins = repo.plugins || [];
     for (const l of repo.pluginLists || []) plugins = plugins.concat(await getJson(l));
     const old = store.cs3.find(r => r.url === u);
-    store.cs3 = store.cs3.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, plugins: plugins.map(p => ({ name: p.name, internalName: p.internalName, url: p.url, version: p.version, description: p.description, authors: p.authors, iconUrl: p.iconUrl, tvTypes: p.tvTypes, installed: !!(old && old.plugins.find(o => o.name === p.name && o.installed)) })) }); save(); return store.cs3;
+    store.cs3 = store.cs3.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, icon: repo.iconUrl || repo.icon || repo.logo || repo.avatar || null, plugins: plugins.map(p => ({ name: p.name, internalName: p.internalName, url: p.url, version: p.version, description: p.description, authors: p.authors, iconUrl: p.iconUrl || p.icon || p.logo || null, icon: p.icon || p.iconUrl || p.logo || null, tvTypes: p.tvTypes, installed: !!(old && old.plugins.find(o => o.name === p.name && o.installed)) })) }); save(); return store.cs3;
   },
   async install(repoUrl, name) {
     const repo = store.cs3.find(r => r.url === repoUrl);
@@ -478,14 +478,6 @@ handlers['rpc:set'] = async (a) => {
   try { if (!rpc) { const R = require('discord-rpc'); rpc = new R.Client({ transport: 'ipc' }); await rpc.login({ clientId: id }); }
     if (!a) return rpc.clearActivity(); await rpc.setActivity({ details: a.details, state: a.state, startTimestamp: new Date(), largeImageKey: a.image, instance: false }); } catch { rpc = null; } return true;
 };
-let party = null;
-handlers['party:host'] = () => {
-  if (party) party.close(); const { WebSocketServer } = require('ws'); party = new WebSocketServer({ port: 8787 });
-  party.on('connection', (c) => c.on('message', (m) => party.clients.forEach(o => o !== c && o.readyState === 1 && o.send(m.toString()))));
-  return { port: 8787, ips: Object.values(os.networkInterfaces()).flat().filter(i => i.family === 'IPv4' && !i.internal).map(i => i.address) };
-};
-handlers['cs3:launch'] = (p) => { if (!p) throw new Error('Set the CloudStream Desktop path in Settings'); const c = spawn(p, [], { detached: true, stdio: 'ignore' }); c.on('error', () => {}); c.unref(); return true; };
-handlers['cs3:folder'] = () => shell.openPath(path.join(dataDir(), 'cs3'));
 
 // ---- CloudStream JVM engine (headless bridge from cloudstream-desktop-unofficial) ----
 let csProc = null, csSeq = 0, csBuf = '', csErr = '', csProviders = [];
@@ -617,8 +609,8 @@ handlers['hk:add'] = async (url) => {
   let u = url.trim(); const gh = u.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)\/?$/);
   if (gh) u = `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/builds/repo-desktop.json`;
   const repo = await getJson(u); store.hikari = store.hikari || [];
-  const plugins = (repo.plugins || []).filter(p => p.url && !/\.cs3$/i.test(p.url)).map(p => ({ name: p.name, url: p.url.replace(/\.hiki$/i, '.jar'), version: p.version, tvTypes: p.tvTypes, installed: fs.existsSync(hkJarFile(p.name)) }));
-  store.hikari = store.hikari.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, plugins }); save(); return store.hikari;
+  const plugins = (repo.plugins || []).filter(p => p.url && !/\.cs3$/i.test(p.url)).map(p => ({ name: p.name, url: p.url.replace(/\.hiki$/i, '.jar'), version: p.version, tvTypes: p.tvTypes, icon: p.iconUrl || p.icon || p.logo || null, iconUrl: p.iconUrl || p.icon || p.logo || null, installed: fs.existsSync(hkJarFile(p.name)) }));
+  store.hikari = store.hikari.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, icon: repo.iconUrl || repo.icon || repo.logo || null, plugins }); save(); return store.hikari;
 };
 handlers['hk:install'] = async (repoUrl, name) => {
   const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name);

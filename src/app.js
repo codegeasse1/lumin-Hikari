@@ -46,7 +46,7 @@ function installedProviders() {
   for (const a of (S.addons || [])) {
     const key = PKEY('st', a.base);
     if (seen.has(key)) continue; seen.add(key);
-    const cts = [...new Set((a.manifest.catalogs || []).map(c => String(c.type || '').toLowerCase()).filter(Boolean()))];
+    const cts = [...new Set((a.manifest.catalogs || []).map(c => String(c.type || '').toLowerCase()).filter(Boolean))];
     out.push({ kind: 'st', id: a.base, name: a.manifest.name || a.base, sub: 'stremio', live: true,
       types: cts.flatMap(t => t === 'tv' ? ['series'] : [t]), cats: (a.manifest.catalogs || []).map(c => c.id) });
   }
@@ -402,10 +402,34 @@ function ploadShow(bg, title, sub) {
   $('#pltitle').textContent = ploadTitle || ''; $('#plsub').textContent = sub || 'Loading…';
 }
 function ploadHide() { $('#pload').hidden = true; }
-function setupSubs(s) {
+async function setupSubs(s) {
   const sel = $('#psub'); sel.innerHTML = '<option value="-1">Subtitles off</option>';
   vid.querySelectorAll('track').forEach(t => t.remove());
-  (s.subtitles || []).forEach((t, i) => { const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = t.lang || 'Sub ' + (i + 1); tr.src = t.url; tr.default = false; vid.appendChild(tr); sel.add(new Option(tr.label, i)); });
+  const subs = s.subtitles || [];
+  for (let i = 0; i < subs.length; i++) {
+    const t = subs[i]; let url = t.url; if (!url) continue;
+    // <track> only renders WebVTT — convert server .srt files on the fly.
+    if (/\.srt(\?|$)/i.test(url)) {
+      try { const txt = await (await fetch(url)).text();
+        const vtt = /^WEBVTT/.test(txt) ? txt : 'WEBVTT\n\n' + txt.replace(/\r/g, '').replace(/(\d+:\d+:\d+),(\d+)/g, '$1.$2');
+        url = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+      } catch {}
+    }
+    const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = t.lang || t.language || 'Sub ' + (i + 1);
+    try { tr.srclang = String(tr.label).slice(0, 2).toLowerCase(); } catch {}
+    tr.src = url; tr.default = false; vid.appendChild(tr); sel.add(new Option(tr.label, i));
+  }
+  const tracks = [...vid.textTracks];
+  if (tracks.length && !tracks.some(t => t.mode === 'showing')) { tracks[0].mode = 'showing'; sel.value = '0'; }
+}
+// Rebuild the subtitle picker from the tracks actually on the video (server
+// tracks, external file, and HLS-manifest tracks all arrive as textTracks).
+function refreshSubSelect() {
+  const sel = $('#psub'); if (!sel || !vid) return;
+  const tracks = [...vid.textTracks], cur = tracks.findIndex(t => t.mode === 'showing');
+  sel.innerHTML = '<option value="-1">Subtitles off</option>';
+  tracks.forEach((t, i) => { try { sel.add(new Option(t.label || t.language || ('Subtitle ' + (i + 1)), i)); } catch {} });
+  try { sel.value = String(cur); } catch {}
 }
 // Try ONE server; resolves when video actually plays, rejects on error/timeout so the caller can try the next.
 function tryPlayOnce(s, title, bg) {
@@ -434,10 +458,10 @@ function tryPlayOnce(s, title, bg) {
       $('#player').hidden = false; $('#ptitle').textContent = title || '';
       api('player:state', true).catch(() => {});
       ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
-      setupSubs(item);
+      await setupSubs(item);
       vid.addEventListener('playing', ok, { once: true });
       vid.addEventListener('error', onErr, { once: true });
-      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); hls.loadSource(item.url); hls.attachMedia(vid); }
+      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {} hls.loadSource(item.url); hls.attachMedia(vid); }
       else { try { vid.src = item.url; } catch (e) { return fail(e); } }
       try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
     } catch (e) { reject(e); }
@@ -511,7 +535,7 @@ async function playEpisode(i) {
 vid.onplaying = ploadHide;
 vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
 let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
-const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60).padStart(2, '0'))}` : '0:00';
+const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
 const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
 $('#psrvs').onclick = () => window.openPlayerServers(); $('#peps').onclick = () => window.openPlayerEpisodes();
@@ -519,6 +543,8 @@ $('#pm').onclick = () => vid.muted = !vid.muted; $('#vol').oninput = (e) => vid.
 $('#pfs').onclick = () => document.fullscreenElement ? document.exitFullscreen() : $('#player').requestFullscreen();
 $('#pspeed').onchange = (e) => vid.playbackRate = +e.target.value;
 $('#psub').onchange = (e) => [...vid.textTracks].forEach((t, i) => t.mode = i === +e.target.value ? 'showing' : 'disabled');
+vid.addEventListener('loadedmetadata', refreshSubSelect);
+try { if (vid.textTracks && vid.textTracks.addEventListener) vid.textTracks.addEventListener('addtrack', () => setTimeout(refreshSubSelect, 300)); } catch {}
 $('#seek').oninput = (e) => vid.currentTime = vid.duration * e.target.value / 1000;
 vid.ontimeupdate = () => { $('#seek').value = vid.duration ? vid.currentTime / vid.duration * 1000 : 0; $('#ptime').textContent = `${fmt(vid.currentTime)} / ${fmt(vid.duration)}`; };
 vid.onplay = vid.onpause = () => $('#pplay').textContent = vid.paused ? '⏵' : '⏸'; vid.onclick = () => $('#pplay').click(); vid.ondblclick = () => $('#pfs').click();
@@ -534,7 +560,10 @@ if (window.lumen.onPlayerClose) window.lumen.onPlayerClose(() => { try { closePl
 // ---------- extensions (tabbed, repo folders, 2-col cards) ----------
 let extTab = 'hikari', extOpen = null;
 const addBox = (id, title, ph, btn, hint, area) => `<div class="box"><b>${title}</b><p class="mute" style="margin:4px 0 10px">${hint}</p><div class="flex">${area ? `<textarea class="in" id="${id}" rows="4" placeholder='${ph}'></textarea>` : `<input class="in" id="${id}" placeholder="${ph}">`}<button class="btn" data-add="${id}">${btn}</button></div></div>`;
-const repoCard = (name, sub, count, badge, url) => `<div class="repocard"><h3>${esc(name)}</h3><div class="rn">${esc(sub || '')}</div><div class="rrow"><span class="tag">${esc(count)}</span>${badge ? `<span class="tag">${esc(badge)}</span>` : ''}<span class="sp"></span><button class="btn sm" data-open="${esc(url)}">Open</button><button class="btn ghost sm" data-rmrepo="${esc(url)}">Remove</button></div></div>`;
+const repoThumb = (t) => t ? `<span class="rav"><img src="${esc(t)}" loading="lazy" alt=""></span>` : '';
+const repoCard = (name, sub, count, badge, url, thumb) => `<div class="repocard"><div class="rhead">${repoThumb(thumb)}<div><h3>${esc(name)}</h3><div class="rn">${esc(sub || '')}</div></div></div><div class="rrow"><span class="tag">${esc(count)}</span>${badge ? `<span class="tag">${esc(badge)}</span>` : ''}<span class="sp"></span><button class="btn sm" data-open="${esc(url)}">Open</button><button class="btn ghost sm" data-rmrepo="${esc(url)}">Remove</button></div></div>`;
+const extAv = (p) => { const t = p.icon || p.iconUrl || p.logo; return t ? `<span class="av"><img src="${esc(t)}" loading="lazy" alt=""></span>` : `<span class="av">${esc((p.name || '?').slice(0, 1))}</span>`; };
+const rowImg = (t) => t ? `<img class="aimg" src="${esc(t)}" loading="lazy" alt="">` : '';
 async function viewExt() {
   await refresh(); const v = $('#view');
   const tabs = [['hikari', 'Hikari repo'], ['cs', 'CloudStream repo'], ['nuvio', 'Nuvio'], ['stremio', 'Stremio'], ['scraper', 'Universal scraper']];
@@ -548,7 +577,7 @@ async function viewExt() {
   if (extTab === 'hikari') {
     if (!extOpen) {
       body.innerHTML = `${addBox('x-hi', 'Hikari repo', 'https://github.com/owner/repo  or  …/repo-desktop.json', 'Add repo', 'Official .jar extensions for Hikari Desktop.')}
-      <div class="repogrid">${(S.hikari || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'HIKARI', r.url)).join('') || '<div class="empty">No repos yet.</div>'}</div>`;
+      <div class="repogrid">${(S.hikari || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'HIKARI', r.url, r.icon)).join('') || '<div class="empty">No repos yet.</div>'}</div>`;
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'hikari', b.dataset.rmrepo); views.ext(); }));
@@ -556,14 +585,14 @@ async function viewExt() {
       const r = (S.hikari || []).find(x => x.url === extOpen);
       if (!r) { extOpen = null; return views.ext(); }
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
-      <div class="extgrid">${r.plugins.map(p => `<div class="extcard"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc((p.tvTypes || []).join(' · '))}</div></div><button class="btn sm ${p.installed ? 'ghost' : ''}" data-hi="${p.installed ? 'hk:uninstall' : 'hk:install'}" data-r="${esc(r.url)}" data-n="${esc(p.name)}">${p.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
+      <div class="extgrid">${r.plugins.map(p => `<div class="extcard">${extAv(p)}<div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc((p.tvTypes || []).join(' · '))}</div></div><button class="btn sm ${p.installed ? 'ghost' : ''}" data-hi="${p.installed ? 'hk:uninstall' : 'hk:install'}" data-r="${esc(r.url)}" data-n="${esc(p.name)}">${p.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-hi]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; try { await api(b.dataset.hi, b.dataset.r, b.dataset.n); } finally { await refresh(); views.ext(); } }));
     }
   } else if (extTab === 'cs') {
     if (!extOpen) {
       body.innerHTML = `${addBox('x-cs', 'CloudStream repo', 'https://raw.githubusercontent.com/…/repo.json', 'Add repo', 'Paste a repo link, open it, then click Install. No downloads, no setup — the engine is built in.')}
-      <div class="repogrid">${(S.cs3 || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'CLOUDSTREAM', r.url)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
+      <div class="repogrid">${(S.cs3 || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'CLOUDSTREAM', r.url, r.icon)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'cs3', b.dataset.rmrepo); views.ext(); }));
@@ -572,14 +601,14 @@ async function viewExt() {
       if (!r) { extOpen = null; return views.ext(); }
       const inst = (S.csProviders || []).map(p => p.name);
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
-      <div class="extgrid">${r.plugins.map(p => { const on = p.installed || inst.includes(p.name); return `<div class="extcard"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc(p.description || '')}</div></div><button class="btn sm ${on ? 'ghost' : ''}" data-cs="${esc(r.url)}" data-n="${esc(p.name)}">${on ? 'Uninstall' : 'Install'}</button></div>`; }).join('')}</div>`;
+      <div class="extgrid">${r.plugins.map(p => { const on = p.installed || inst.includes(p.name); return `<div class="extcard">${extAv(p)}<div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc(p.description || '')}</div></div><button class="btn sm ${on ? 'ghost' : ''}" data-cs="${esc(r.url)}" data-n="${esc(p.name)}">${on ? 'Uninstall' : 'Install'}</button></div>`; }).join('')}</div>`;
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-cs]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api('cs3:install', b.dataset.cs, b.dataset.n); toast('Installed'); await refresh(); views.ext(); }));
     }
   } else if (extTab === 'nuvio') {
     if (!extOpen) {
       body.innerHTML = `${addBox('x-nu', 'Nuvio scraper repos', 'https://github.com/owner/repo', 'Add repo', 'Repo with a manifest.json listing JS scrapers. TMDB key is built in.')}
-      <div class="repogrid">${(S.nuvio || []).map(r => repoCard(r.name, r.base, `${(r.scrapers || []).length} scrapers`, 'NUVIO', r.base)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
+      <div class="repogrid">${(S.nuvio || []).map(r => repoCard(r.name, r.base, `${(r.scrapers || []).length} scrapers`, 'NUVIO', r.base, r.icon)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'nuvio', b.dataset.rmrepo); views.ext(); }));
@@ -587,14 +616,14 @@ async function viewExt() {
       const r = (S.nuvio || []).find(x => x.base === extOpen);
       if (!r) { extOpen = null; return views.ext(); }
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
-      <div class="box">${r.scrapers.map(s => `<div class="item"><span class="sp">${esc(s.name || s.id)} ${(s.supportedTypes || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</span>${s.hasSettings ? `<button class="btn ghost sm" data-nucfg="${esc(s.id)}" data-b="${esc(r.base)}">Configure</button>` : ''}<button class="btn sm ${s.installed ? 'ghost' : ''}" data-nu="${s.installed ? 'nuvio:uninstall' : 'nuvio:install'}" data-b="${esc(r.base)}" data-id="${esc(s.id)}">${s.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
+      <div class="box">${r.scrapers.map(s => `<div class="item">${rowImg(s.icon || s.iconUrl || s.logo)}<span class="sp">${esc(s.name || s.id)} ${(s.supportedTypes || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</span>${s.hasSettings ? `<button class="btn ghost sm" data-nucfg="${esc(s.id)}" data-b="${esc(r.base)}">Configure</button>` : ''}<button class="btn sm ${s.installed ? 'ghost' : ''}" data-nu="${s.installed ? 'nuvio:uninstall' : 'nuvio:install'}" data-b="${esc(r.base)}" data-id="${esc(s.id)}">${s.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-nu]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api(b.dataset.nu, b.dataset.b, b.dataset.id); toast(b.dataset.nu === 'nuvio:install' ? 'Installed' : 'Uninstalled'); await refresh(); views.ext(); }));
       body.querySelectorAll('[data-nucfg]').forEach(b => b.onclick = guard(async () => { const current = await api('nuvio:settings:get', b.dataset.b, b.dataset.nucfg); const value = prompt('Provider settings (JSON object)', JSON.stringify(current || {}, null, 2)); if (value == null) return; await api('nuvio:settings:set', b.dataset.b, b.dataset.nucfg, value); toast('Provider settings saved'); }));
     }
   } else if (extTab === 'stremio') {
     body.innerHTML = `${addBox('x-st', 'Stremio addons', 'https://addon.example/manifest.json', 'Add', 'Any addon URL that serves manifest.json (stremio:// links work too).')}
-    <div class="box">${S.addons.map(a => `<div class="item"><b>${esc(a.manifest.name)}</b><span class="tag">v${esc(a.manifest.version)}</span><span class="mute sp">${esc((a.manifest.resources || []).map(r => r.name || r).join(', '))}</span><button class="btn ghost sm" data-rm="addon" data-k="${esc(a.base)}">Remove</button></div>`).join('')}</div>`;
+    <div class="box">${S.addons.map(a => `<div class="item">${rowImg(a.manifest.logo)}<b>${esc(a.manifest.name)}</b><span class="tag">v${esc(a.manifest.version)}</span><span class="mute sp">${esc((a.manifest.resources || []).map(r => r.name || r).join(', '))}</span><button class="btn ghost sm" data-rm="addon" data-k="${esc(a.base)}">Remove</button></div>`).join('')}</div>`;
     bindAdds();
     body.querySelectorAll('[data-rm]').forEach(b => b.onclick = guard(async () => { await api('remove', b.dataset.rm, b.dataset.k); views.ext(); }));
   } else {
