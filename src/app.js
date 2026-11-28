@@ -12,9 +12,46 @@ const bindCards = (root) => root.querySelectorAll('.card').forEach(c => { c.oncl
 const PKEY = (kind, id) => kind + ':' + id;
 const PSPLIT = (k) => { const i = String(k).indexOf(':'); return { kind: k.slice(0, i), id: k.slice(i + 1) }; };
 function installedProviders() {
-  const out = [];
-  for (const p of (S.csProviders || [])) out.push({ kind: 'cs', id: p.name, name: p.name, sub: p.lang || 'cs3', types: p.types || [], cats: (p.mainPage || []).map(m => m.name) });
-  for (const p of (S.hkProviders || [])) out.push({ kind: 'hk', id: p.id, name: p.name, sub: 'hikari', types: (p.types || []).map(t => String(t).toLowerCase()), cats: (p.catalogs || []).map(c => c.name) });
+  // Union of everything the user installed (store) enriched with live engine
+  // data when available — so an installed extension is always selectable,
+  // even while its engine is still starting.
+  const out = [], seen = new Set();
+  const liveCs = {}, liveHk = {};
+  for (const p of (S.csProviders || [])) liveCs[String(p.name).toLowerCase()] = p;
+  for (const p of (S.hkProviders || [])) { liveHk[String(p.id).toLowerCase()] = p; if (p.name) liveHk[String(p.name).toLowerCase()] = p; }
+  const guessTypes = (t) => { const s = String(t || '').toLowerCase(), r = []; if (/movie/.test(s)) r.push('movie'); if (/tv|series|show/.test(s)) r.push('series'); if (/anime/.test(s)) r.push('anime'); if (/doc/.test(s)) r.push('doc'); if (/live/.test(s)) r.push('live'); return r; };
+  for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
+    if (!p.installed) continue;
+    const live = liveCs[String(p.name).toLowerCase()], key = PKEY('cs', p.name);
+    if (seen.has(key)) continue; seen.add(key);
+    out.push({ kind: 'cs', id: p.name, name: p.name, sub: (live && live.lang) || 'cloudstream', live: !!live,
+      types: live ? (live.types || []) : [...new Set((p.tvTypes || []).flatMap(guessTypes))],
+      cats: live ? (live.mainPage || []).map(m => m.name) : [] });
+  }
+  for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
+    if (!p.installed) continue;
+    const live = liveHk[String(p.name).toLowerCase()], id = (live && live.id) || p.name, key = PKEY('hk', id);
+    if (seen.has(key)) continue; seen.add(key);
+    out.push({ kind: 'hk', id, name: p.name, sub: 'hikari', live: !!live,
+      types: live ? (live.types || []).map(t => String(t).toLowerCase()) : [...new Set((p.tvTypes || []).flatMap(guessTypes))],
+      cats: live ? (live.catalogs || []).map(c => c.name) : [] });
+  }
+  for (const r of (S.nuvio || [])) for (const s of (r.scrapers || [])) {
+    if (!s.installed) continue;
+    const key = PKEY('nv', s.id);
+    if (seen.has(key)) continue; seen.add(key);
+    const types = [...new Set((s.supportedTypes || []).flatMap(t => { const l = String(t).toLowerCase(); return l === 'tv' ? ['series'] : (/movie|series|anime|doc|live/.test(l) ? [l] : []); }))];
+    out.push({ kind: 'nv', id: s.id, name: s.name || s.id, sub: 'nuvio', live: true, types, cats: [] });
+  }
+  for (const a of (S.addons || [])) {
+    const key = PKEY('st', a.base);
+    if (seen.has(key)) continue; seen.add(key);
+    const cts = [...new Set((a.manifest.catalogs || []).map(c => String(c.type || '').toLowerCase()).filter(Boolean()))];
+    out.push({ kind: 'st', id: a.base, name: a.manifest.name || a.base, sub: 'stremio', live: true,
+      types: cts.flatMap(t => t === 'tv' ? ['series'] : [t]), cats: (a.manifest.catalogs || []).map(c => c.id) });
+  }
+  for (const p of (S.csProviders || [])) { const k = PKEY('cs', p.name); if (!seen.has(k)) { seen.add(k); out.push({ kind: 'cs', id: p.name, name: p.name, sub: p.lang || 'cs3', live: true, types: p.types || [], cats: (p.mainPage || []).map(m => m.name) }); } }
+  for (const p of (S.hkProviders || [])) { const k = PKEY('hk', p.id); if (!seen.has(k)) { seen.add(k); out.push({ kind: 'hk', id: p.id, name: p.name, sub: 'hikari', live: true, types: (p.types || []).map(t => String(t).toLowerCase()), cats: (p.catalogs || []).map(c => c.name) }); } }
   return out;
 }
 const selProv = () => (S.settings && S.settings.selProv) || 'all';
@@ -69,17 +106,37 @@ async function viewHome() {
     }
   } else {
     const { kind, id } = PSPLIT(sel);
-    if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
-      if (p && p.hasMainPage) for (const mp of (p.mainPage || []).slice(0, 3)) {
-        try { const rs = await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages);
-          for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items); } catch {}
+    if (kind === 'st') {
+      const a = (S.addons || []).find(x => x.base === id);
+      if (a) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
+        try { const j = await api('stremio:catalog', a.base, c.type, c.id); if (!(j.metas || []).length) continue;
+          push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, (j.metas || []).map(m => ({ ...m, base: a.base, provider: a.manifest.name }))); showHero(); } catch {}
         if (tab !== 'home') return;
       }
-    } else if (kind === 'hk') { const p = (S.hkProviders || []).find(x => x.id === id);
-      if (p) for (const cat of (p.catalogs || []).slice(0, 3)) {
-        try { push(`${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`, await api('hk:catalog', p.id, cat.id, 1)); } catch {}
-        if (tab !== 'home') return;
+    } else if (kind === 'nv') {
+      rows.innerHTML = '<div class="empty">This Nuvio provider has no home catalogs — open Search and type a movie or series name to use it.</div>';
+    } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
+      if (p && p.hasMainPage) {
+        for (const mp of (p.mainPage || []).slice(0, 3)) {
+          try { const rs = await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages);
+            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items); } catch {}
+          if (tab !== 'home') return;
+        }
+      } else {
+        rows.innerHTML = '<div class="empty">Extension installed, but the CloudStream engine has not loaded it yet — open Extensions and check the engine status, then come back.</div>';
       }
+    } else if (kind === 'hk') {
+      const live = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
+      if (live) {
+        for (const cat of (live.catalogs || []).slice(0, 3)) {
+          try { push(`${esc(cat.name)} <span class="mute">· ${esc(live.name)}</span>`, await api('hk:catalog', live.id, cat.id, 1)); } catch {}
+          if (tab !== 'home') return;
+        }
+      } else {
+        rows.innerHTML = '<div class="empty">Extension installed, but the Hikari engine has not loaded it yet — open Extensions and check the engine status, then come back.</div>';
+      }
+    } else {
+      rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
     }
   }
   showHero();
@@ -87,12 +144,23 @@ async function viewHome() {
 }
 
 // ---------- provider dialogs ----------
-function openProvDialog() {
+async function openProvDialog() {
   const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
+  modal.innerHTML = '<div class="sheet" style="width:min(760px,94vw)"><div class="empty">Loading providers…</div></div>';
+  try { S = await api('store:get'); } catch {}
+  // Pull live engine state so installed-but-starting engines are labelled, not hidden.
+  try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; } catch {}
+  try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; } catch {}
   const provs = installedProviders(), sel = selProv(), multi = multiOn();
   let typeF = '';
   const types = [['movie', 'Movies'], ['series', 'Series'], ['anime', 'Anime'], ['doc', 'Docs'], ['live', 'Live']];
   const match = (p) => !typeF || (p.types || []).some(t => String(t).toLowerCase().includes(typeF)) || (!(p.types || []).length);
+  const sub = (p) => {
+    if (p.kind === 'nv') return 'nuvio · search + streams';
+    if (p.kind === 'st') return `stremio · ${p.cats.length} catalogs`;
+    if (p.live) return `${esc(p.sub)} · ${p.cats.length} catalogs`;
+    return `${esc(p.sub)} · installed (engine starting…)`;
+  };
   const render = () => {
     const list = provs.filter(match);
     $('.sheet').innerHTML = `<h1 style="font-size:22px">${multi ? 'Manage Home Screen Feed' : 'Select Provider'}</h1>
@@ -101,7 +169,7 @@ function openProvDialog() {
     <div class="ptabs">${types.map(([k, l]) => `<button data-t="${k}" class="${typeF === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     ${multi ? `<div class="flex"><div class="sp"><b>Active Providers Feed</b></div><div><b>Available Plugins</b></div></div><div id="feedcols"></div>`
     : `<div class="${''}"><button class="provcard ${sel === 'all' ? 'sel' : ''}" data-sel="all"><span class="av">✦</span><span class="sp"><b>All</b><br><small>Everything installed</small></span></button>
-      ${list.map(p => `<button class="provcard ${sel === PKEY(p.kind, p.id) ? 'sel' : ''}" data-sel="${esc(PKEY(p.kind, p.id))}"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><span class="sp"><b>${esc(p.name)}</b><br><small>${esc(p.sub)} · ${p.cats.length} catalogs</small></span></button>`).join('') || '<div class="empty">No extensions installed yet — add one in Extensions.</div>'}</div>`}
+      ${list.map(p => `<button class="provcard ${p.live === false ? 'off' : ''} ${sel === PKEY(p.kind, p.id) ? 'sel' : ''}" data-sel="${esc(PKEY(p.kind, p.id))}"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><span class="sp"><b>${esc(p.name)}</b><br><small>${sub(p)}</small></span></button>`).join('') || '<div class="empty">No extensions installed yet — add one in Extensions.</div>'}</div>`}
     <div class="flex" style="margin-top:14px"><span class="sp"></span><button class="btn" id="provsave">Save &amp; Close</button></div>`;
     $('.ptabs').querySelectorAll('button').forEach(b => b.onclick = () => { typeF = typeF === b.dataset.t ? '' : b.dataset.t; render(); });
     const mt = $('#multit'); if (mt) mt.onchange = guard(async () => { await api('settings:set', { multiFeed: mt.checked }); await refresh(); render(); });
@@ -123,7 +191,6 @@ function openProvDialog() {
   modal.innerHTML = '<div class="sheet" style="width:min(760px,94vw)"></div>';
   render();
 }
-
 function viewSearch() {
   $('#view').innerHTML = '<h1>Search</h1><input class="in" id="q" placeholder="Search movies, series, anime across all sources…" autofocus><div id="res"></div>';
   let tmr; $('#q').oninput = (e) => { clearTimeout(tmr); tmr = setTimeout(() => runSearch(e.target.value.trim()), 350); };
