@@ -42,7 +42,8 @@
         "nsis",
         "msi"
       ],
-      "artifactName": "lumin-Hikari-${version}.${ext}"
+      "artifactName": "lumin-Hikari-${version}.${ext}",
+      "icon": "icon.ico"
     },
     "linux": {
       "target": "AppImage"
