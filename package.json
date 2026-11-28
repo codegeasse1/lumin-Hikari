@@ -50,5 +50,6 @@
     "mac": {
       "target": "dmg"
     }
-  }
+  },
+  "author": "codegeasse1"
 }
