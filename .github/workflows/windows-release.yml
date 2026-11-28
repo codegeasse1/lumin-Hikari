@@ -45,7 +45,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if (Test-Path 'cs-engine/lumen-bridge.args') { Write-Host 'cs-engine already present, skipping'; exit 0 }
           git clone --depth 1 --recurse-submodules https://github.com/errorcode26/cloudstream-desktop-unofficial cs-src
-          Copy-Item cloudstream-bridge/LumenBridgeMain.kt cs-src/desktop-app/src/main/kotlin/com/lagradost/cloudstream3/desktop/bridge/ -Force
+          $bd = 'cs-src/desktop-app/src/main/kotlin/com/lagradost/cloudstream3/desktop/bridge'
+          New-Item -ItemType Directory -Force $bd | Out-Null
+          Copy-Item cloudstream-bridge/LumenBridgeMain.kt $bd/ -Force
           $g = Get-Content cloudstream-bridge/bridge.gradle.kts.txt -Raw
           if (-not (Select-String -Path cs-src/desktop-app/build.gradle.kts -Pattern 'writeBridgeArgs' -Quiet)) { Add-Content cs-src/desktop-app/build.gradle.kts $g }
           Push-Location cs-src
@@ -70,6 +72,8 @@ jobs:
           }
           $cp = $rel -join ';'
           Set-Content cs-engine/lumen-bridge.args "-Xmx1g`n-Djava.security.manager=allow`n-Djava.awt.headless=true`n-Dfile.encoding=UTF-8`n-cp`n`"$cp`"`ncom.lagradost.cloudstream3.desktop.bridge.LumenBridgeMain`n" -Encoding Ascii
+          $njar = (Get-ChildItem cs-engine/lib/*.jar).Count
+          Write-Host "cs-engine OK: $njar jars, args bytes=$((Get-Item cs-engine/lumen-bridge.args).Length)"
           Get-ChildItem cs-engine | Select-Object Name, Length
           Remove-Item cs-src -Recurse -Force
       - name: Build hikari-runner engine
@@ -111,7 +115,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          $files = @(Get-ChildItem -Path "dist" -File -Include "*.exe","*.msi" | Where-Object { $_.Name -like "lumin-Hikari-*" } | Select-Object -ExpandProperty FullName)
+          $files = @(Get-ChildItem -Path "dist\*" -Include "*.exe","*.msi" | Where-Object { $_.Name -like "lumin-Hikari-*" } | Select-Object -ExpandProperty FullName)
           if ($files.Count -eq 0) { Write-Error "No installers built"; exit 1 }
           gh release create $tag @files --repo "$env:GITHUB_REPOSITORY" --title "lumin-Hikari $tag" --notes "Windows installers (exe + msi) built from $tag." 2>$null
           if ($LASTEXITCODE -ne 0) { gh release upload $tag @files --repo "$env:GITHUB_REPOSITORY" --clobber }

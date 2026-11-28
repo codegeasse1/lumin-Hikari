@@ -213,44 +213,95 @@ const engineOf = (s) => s.engine || (/hikari/i.test(s.source || '') ? 'hikari' :
 
 async function openDetail(m) {
   tab = 'detail';
+  try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === 'home'));
   const v = $('#view'); v.scrollTop = 0;
   v.innerHTML = '<div class="dpage"><div class="empty">Loading…</div></div>';
   try {
     let meta = m, eps = [];
-    const isCS = !!(m.src && m.src.startsWith('cs:')), isHK = !!(m.src && m.src.startsWith('hk:'));
+    const fromRec = m.src === 'tmdb:rec';
+    const isCS = !fromRec && !!(m.src && m.src.startsWith('cs:')), isHK = !fromRec && !!(m.src && m.src.startsWith('hk:'));
     const prov = isCS ? m.src.slice(3) : isHK ? m.src.slice(3) : null;
-    if (isCS) { const d = await api('cs:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
+    if (fromRec) {
+      const full = await api('tmdb:full', m.id, m.type === 'movie' ? 'movie' : 'series');
+      meta = { ...m, poster: m.poster || full.meta.poster, backdrop: full.meta.backdrop || m.poster,
+        description: full.meta.overview, year: full.meta.year, genres: full.meta.genres, runtime: fmtMin(full.meta.runtime),
+        rating: full.meta.rating, release: full.meta.release };
+      var recCast = full.cast, recStudios = full.studios, recTrailer = full.trailer, recShots = full.shots, recSlides = full.slides, recRecs = full.recs, recFacts = full.facts, recRating = full.meta.rating;
+    }
+    else if (isCS) { const d = await api('cs:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
     else if (isHK) { const d = await api('hk:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
     else if (m.src) eps = await api('hikari:episodes', m.src, m.id);
     else { const j = await api('stremio:meta', m.base, m.type, m.id); meta = { ...m, ...j.meta }; eps = (meta.videos || []).filter(v => v.season !== 0).map(v => ({ id: v.id, title: `S${v.season}E${v.episode}${v.title || v.name ? ' · ' + (v.title || v.name) : ''}` })); }
-    // TMDB enrichment (built-in key, no user key needed)
-    let tinfo = null, cast = [], studios = [], stills = {};
-    try { tinfo = await api('tmdb:find', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year); } catch {}
-    if (tinfo) {
-      if (!meta.poster || !meta.backdrop) meta = { ...meta, poster: meta.poster || tinfo.poster, backdrop: meta.backdrop || tinfo.backdrop };
-      try { const c = await api('tmdb:credits', tinfo.id, meta.type === 'movie' ? 'movie' : 'series'); cast = c.cast || []; studios = c.studios || []; } catch {}
-      if (meta.type !== 'movie' && eps.length) {
-        let sn = 1; const first = eps[0].id || '';
-        const hm = String(first).match(/^(\d+):\d+:/); if (hm) sn = +hm[1];
-        else { const sm = String(eps[0].title || '').match(/S(\d+)/i); if (sm) sn = +sm[1]; }
-        try { for (const e of await api('tmdb:season', tinfo.id, sn)) stills[e.n] = e; } catch {}
+    // TMDB enrichment (built-in key, no user key needed): credits, trailer, backdrops, recommendations, facts.
+    let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null;
+    if (typeof recCast !== 'undefined') { cast = recCast; studios = recStudios; trailer = recTrailer; shots = recShots; slides = recSlides; recs = recRecs; facts = recFacts; tinfo = { id: m.id, rating: recRating }; }
+    else {
+      try { tinfo = await api('tmdb:find', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year); } catch {}
+      if (tinfo) {
+        if (!meta.poster || !meta.backdrop) meta = { ...meta, poster: meta.poster || tinfo.poster, backdrop: meta.backdrop || tinfo.backdrop };
+        try {
+          const full = await api('tmdb:full', tinfo.id, meta.type === 'movie' ? 'movie' : 'series');
+          cast = full.cast; studios = full.studios; trailer = full.trailer; shots = full.shots; slides = full.slides; recs = full.recs; facts = full.facts;
+          if (full.meta.rating) tinfo.rating = full.meta.rating;
+          if (!meta.description && full.meta.overview) meta = { ...meta, description: full.meta.overview };
+          if (!meta.runtime && full.meta.runtime) meta = { ...meta, runtime: fmtMin(full.meta.runtime) };
+        } catch { try { const c = await api('tmdb:credits', tinfo.id, meta.type === 'movie' ? 'movie' : 'series'); cast = c.cast || []; studios = c.studios || []; } catch {} }
+        if (meta.type !== 'movie' && eps.length) {
+          let sn = 1; const first = eps[0].id || '';
+          const hm = String(first).match(/^(\d+):\d+:/); if (hm) sn = +hm[1];
+          else { const sm = String(eps[0].title || '').match(/S(\d+)/i); if (sm) sn = +sm[1]; }
+          try { for (const e of await api('tmdb:season', tinfo.id, sn)) stills[e.n] = e; } catch {}
+        }
       }
     }
     const stillFor = (e, i) => e.image || (stills[i + 1] && stills[i + 1].still) || meta.backdrop || meta.poster || '';
     const isSeries = meta.type !== 'movie' && eps.length > 1;
     meta.__mid = m.id;
     const page = $('.dpage');
+    const factsLine = (() => {
+      if (!facts) return '';
+      const parts = [];
+      if (facts.status) parts.push(facts.status);
+      if (facts.release) parts.push(facts.release);
+      if (facts.runtime) parts.push(fmtMin(facts.runtime));
+      if (facts.director) parts.push('Dir. ' + facts.director);
+      if (facts.seasons) parts.push(facts.seasons + ' season' + (facts.seasons > 1 ? 's' : ''));
+      if (facts.episodes) parts.push(facts.episodes + ' episodes');
+      if (facts.budget) parts.push('Budget $' + Math.round(facts.budget / 1e6) + 'M');
+      if (facts.revenue) parts.push('Revenue $' + Math.round(facts.revenue / 1e6) + 'M');
+      if (facts.countries && facts.countries.length) parts.push(facts.countries.join(', '));
+      return parts.length ? `<div class="dfacts">${parts.map(esc).join(' &nbsp;·&nbsp; ')}</div>` : '';
+    })();
     page.innerHTML = `<div class="dhero" style="background-image:url('${esc(meta.backdrop || meta.poster || '')}')"><button class="dbback" id="dback">←</button>
       <div class="dinfo"><span class="tag">${esc(isCS ? 'CloudStream · ' + prov : isHK ? 'Hikari · ' + prov : meta.src || 'Stremio')}</span>
       <h1>${esc(meta.name)}</h1>
       <div class="dmeta">${[meta.year || meta.releaseInfo, meta.type === 'movie' ? 'Movie' : 'TV Series', meta.runtime, tinfo && tinfo.rating ? 'TMDB ' + Number(tinfo.rating).toFixed(1) : null, meta.imdbRating && '★ ' + meta.imdbRating].filter(Boolean).join(' &nbsp;·&nbsp; ')} ${(meta.genres || []).map(g => `<span class="tag">${esc(g)}</span>`).join('')}</div>
+      ${factsLine}
+      ${facts && facts.tagline ? `<p class="dtag">${esc(facts.tagline)}</p>` : ''}
       <p class="d">${esc(meta.description || meta.overview || '')}</p>
-      <div class="drow"><button class="btn" id="watch">▶ ${isSeries ? 'Play S1 E1' : 'Find streams'}</button></div></div></div>
+      <div class="drow"><button class="btn" id="watch">▶ ${isSeries ? 'Play S1 E1' : 'Find streams'}</button>${trailer ? `<button class="btn ghost" id="trailer">🎬 Trailer</button>` : ''}</div></div></div>
       <div class="dbody">${isSeries ? `<div class="eprow"><input class="in" id="epq" placeholder="Find episode by number or name…"><button class="btn ghost" id="epsort">Sort ↓</button></div><div class="eps epgrid" id="epgrid"></div>` : ''}
+      ${shots.length ? `<h2>Screenshots</h2><div class="shotrow">${shots.map(s => `<img src="${esc(s)}" loading="lazy" alt="">`).join('')}</div>` : ''}
+      ${recs.length ? `<h2>You may also like</h2><div class="row" id="recrow">${recs.map(r => `<div class="card" tabindex="0" data-rid="${r.id}" data-rt="${esc(r.title)}" data-rp="${esc(r.poster)}"><div class="img" style="background-image:url('${esc(r.poster)}')"></div><p>${esc(r.title)}</p><small>${esc(r.year || '')}${r.rating ? ' · TMDB ' + Number(r.rating).toFixed(1) : ''}</small></div>`).join('')}</div>` : ''}
       ${cast.length ? `<h2>Cast &amp; Crew</h2><div class="castrow">${cast.map(c => `<div class="castcard"><div class="cp" style="background-image:url('${esc(c.photo || '')}')"></div><b>${esc(c.name)}</b><small>${esc(c.character || '')}</small></div>`).join('')}</div>` : ''}
       ${studios.length ? `<h2>Production studios</h2><div class="studios">${studios.map(s => s.logo ? `<img src="${esc(s.logo)}" title="${esc(s.name)}" alt="">` : `<span class="tag">${esc(s.name)}</span>`).join('')}</div>` : ''}</div>`;
     $('#dback').onclick = () => { tab = 'home'; views.home(); };
+    if (trailer) $('#trailer').onclick = () => api('open:external', trailer.url);
+    const recRow = $('#recrow');
+    if (recRow) recRow.querySelectorAll('.card').forEach(c => { const go = () => openDetail({ id: +c.dataset.rid, type: meta.type === 'movie' ? 'movie' : 'series', name: c.dataset.rt, poster: c.dataset.rp, src: 'tmdb:rec' }); c.onclick = go; c.onkeydown = (e) => { if (e.key === 'Enter') go(); }; });
+    // Backdrop slideshow: cycle TMDB backdrops every 3s (preloaded so it flips fast).
+    const heroEl = $('.dhero');
+    const slidesAll = [meta.backdrop, ...slides].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).slice(0, 8);
+    if (heroEl && slidesAll.length > 1) {
+      let si = 0;
+      slidesAll.forEach(u => { const im = new Image(); im.src = u; });
+      window.__dslide = setInterval(() => {
+        if (tab !== 'detail' || !document.body.contains(heroEl)) { try { clearInterval(window.__dslide); } catch {} window.__dslide = null; return; }
+        si = (si + 1) % slidesAll.length;
+        heroEl.style.backgroundImage = `url('${slidesAll[si]}')`;
+      }, 3000);
+    }
     const renderEps = (list) => {
       $('#epgrid').innerHTML = list.map((e, i) => `<button class="epcard" data-i="${eps.indexOf(e)}"><div class="epimg">${stillFor(e, eps.indexOf(e)) ? `<img src="${esc(stillFor(e, eps.indexOf(e)))}" loading="lazy" alt="">` : ''}<span class="epnum">${eps.indexOf(e) + 1}</span></div><div class="ept"><b>${esc((e.title || '').split('·')[0].trim() || ('Episode ' + (eps.indexOf(e) + 1)))}</b><span>${esc(e.title || '')}</span></div></button>`).join('');
       $('#epgrid').querySelectorAll('.epcard').forEach(b => b.onclick = () => openServers(meta, eps, +b.dataset.i));
@@ -298,6 +349,7 @@ async function collectServers(meta, id, onOne) {
 // Full-window servers screen: fullscreen TMDB backdrop, chips on top, list below.
 async function openServers(meta, eps, epIdx) {
   tab = 'servers';
+  try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
   document.querySelectorAll('#nav button').forEach(b => b.classList.remove('on'));
   const v = $('#view'); v.scrollTop = 0;
   const ep = eps[Math.max(0, Math.min(epIdx || 0, eps.length - 1))] || { id: null, title: meta.name };
@@ -460,6 +512,7 @@ vid.onplaying = ploadHide;
 vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
 let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60).padStart(2, '0'))}` : '0:00';
+const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
 $('#psrvs').onclick = () => window.openPlayerServers(); $('#peps').onclick = () => window.openPlayerEpisodes();
 $('#pm').onclick = () => vid.muted = !vid.muted; $('#vol').oninput = (e) => vid.volume = e.target.value;
@@ -524,12 +577,21 @@ async function viewExt() {
       body.querySelectorAll('[data-cs]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api('cs3:install', b.dataset.cs, b.dataset.n); toast('Installed'); await refresh(); views.ext(); }));
     }
   } else if (extTab === 'nuvio') {
-    body.innerHTML = `${addBox('x-nu', 'Nuvio scraper repos', 'https://github.com/owner/repo', 'Add repo', 'Repo with a manifest.json listing JS scrapers. TMDB key is built in.')}
-    ${(S.nuvio || []).map(r => `<div class="box"><div class="flex"><b class="sp">${esc(r.name)}</b><button class="btn ghost sm" data-rm="nuvio" data-k="${esc(r.base)}">Remove repo</button></div>${r.scrapers.map(s => `<div class="item"><span class="sp">${esc(s.name || s.id)} ${(s.supportedTypes || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</span>${s.hasSettings ? `<button class="btn ghost sm" data-nucfg="${esc(s.id)}" data-b="${esc(r.base)}">Configure</button>` : ''}<button class="btn sm ${s.installed ? 'ghost' : ''}" data-nu="${s.installed ? 'nuvio:uninstall' : 'nuvio:install'}" data-b="${esc(r.base)}" data-id="${esc(s.id)}">${s.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`).join('') || '<div class="empty">No repos yet.</div>'}`;
-    bindAdds();
-    body.querySelectorAll('[data-rm]').forEach(b => b.onclick = guard(async () => { await api('remove', b.dataset.rm, b.dataset.k); views.ext(); }));
-    body.querySelectorAll('[data-nu]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api(b.dataset.nu, b.dataset.b, b.dataset.id); views.ext(); }));
-    body.querySelectorAll('[data-nucfg]').forEach(b => b.onclick = guard(async () => { const current = await api('nuvio:settings:get', b.dataset.b, b.dataset.nucfg); const value = prompt('Provider settings (JSON object)', JSON.stringify(current || {}, null, 2)); if (value == null) return; await api('nuvio:settings:set', b.dataset.b, b.dataset.nucfg, value); toast('Provider settings saved'); }));
+    if (!extOpen) {
+      body.innerHTML = `${addBox('x-nu', 'Nuvio scraper repos', 'https://github.com/owner/repo', 'Add repo', 'Repo with a manifest.json listing JS scrapers. TMDB key is built in.')}
+      <div class="repogrid">${(S.nuvio || []).map(r => repoCard(r.name, r.base, `${(r.scrapers || []).length} scrapers`, 'NUVIO', r.base)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
+      bindAdds();
+      body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
+      body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'nuvio', b.dataset.rmrepo); views.ext(); }));
+    } else {
+      const r = (S.nuvio || []).find(x => x.base === extOpen);
+      if (!r) { extOpen = null; return views.ext(); }
+      body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
+      <div class="box">${r.scrapers.map(s => `<div class="item"><span class="sp">${esc(s.name || s.id)} ${(s.supportedTypes || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</span>${s.hasSettings ? `<button class="btn ghost sm" data-nucfg="${esc(s.id)}" data-b="${esc(r.base)}">Configure</button>` : ''}<button class="btn sm ${s.installed ? 'ghost' : ''}" data-nu="${s.installed ? 'nuvio:uninstall' : 'nuvio:install'}" data-b="${esc(r.base)}" data-id="${esc(s.id)}">${s.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
+      $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
+      body.querySelectorAll('[data-nu]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api(b.dataset.nu, b.dataset.b, b.dataset.id); toast(b.dataset.nu === 'nuvio:install' ? 'Installed' : 'Uninstalled'); await refresh(); views.ext(); }));
+      body.querySelectorAll('[data-nucfg]').forEach(b => b.onclick = guard(async () => { const current = await api('nuvio:settings:get', b.dataset.b, b.dataset.nucfg); const value = prompt('Provider settings (JSON object)', JSON.stringify(current || {}, null, 2)); if (value == null) return; await api('nuvio:settings:set', b.dataset.b, b.dataset.nucfg, value); toast('Provider settings saved'); }));
+    }
   } else if (extTab === 'stremio') {
     body.innerHTML = `${addBox('x-st', 'Stremio addons', 'https://addon.example/manifest.json', 'Add', 'Any addon URL that serves manifest.json (stremio:// links work too).')}
     <div class="box">${S.addons.map(a => `<div class="item"><b>${esc(a.manifest.name)}</b><span class="tag">v${esc(a.manifest.version)}</span><span class="mute sp">${esc((a.manifest.resources || []).map(r => r.name || r).join(', '))}</span><button class="btn ghost sm" data-rm="addon" data-k="${esc(a.base)}">Remove</button></div>`).join('')}</div>`;
@@ -550,6 +612,6 @@ async function viewSettings() {
 }
 
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
-const go = guard(async (t) => { tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
+const go = guard(async (t) => { try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => go(b.dataset.tab));
 go('home');

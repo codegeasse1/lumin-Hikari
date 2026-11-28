@@ -391,6 +391,36 @@ Object.assign(handlers, {
     const j = await getJson(`https://api.themoviedb.org/3/tv/${id}/season/${season || 1}?api_key=${encodeURIComponent(key)}`);
     return (j.episodes || []).map(e => ({ n: e.episode_number, name: e.name, still: tmdbImg(e.still_path, 'w300'), overview: e.overview }));
   },
+  // One call for the whole detail screen: credits, trailer, backdrops, recommendations, facts.
+  'tmdb:full': async (id, type) => {
+    const key = tmdbKey(), kind = type === 'movie' ? 'movie' : 'tv';
+    const base = `https://api.themoviedb.org/3/${kind}/${id}?api_key=${encodeURIComponent(key)}`;
+    const [d, c, v, im, rc] = await Promise.all([
+      getJson(base),
+      getJson(`${base}/credits?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
+      getJson(`${base}/videos?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
+      getJson(`${base}/images?api_key=${encodeURIComponent(key)}&include_image_language=en,null`).catch(() => ({})),
+      getJson(`${base}/recommendations?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
+    ]);
+    const trailer = ((v.results || []).find(x => x.type === 'Trailer' && x.site === 'YouTube') || (v.results || []).find(x => x.site === 'YouTube'));
+    const runtime = type === 'movie' ? (d.runtime || null) : ((d.episode_run_time || [])[0] || null);
+    return {
+      meta: { title: d.title || d.name, poster: tmdbImg(d.poster_path), backdrop: tmdbImg(d.backdrop_path, 'w1280'), rating: d.vote_average,
+        year: (d.release_date || d.first_air_date || '').slice(0, 4), overview: d.overview,
+        genres: (d.genres || []).map(g => g.name), runtime, release: d.release_date || d.first_air_date || '' },
+      facts: { status: d.status || '', release: d.release_date || d.first_air_date || '', runtime,
+        director: ((c.crew || []).find(x => x.job === 'Director') || {}).name || '',
+        seasons: d.number_of_seasons || null, episodes: d.number_of_episodes || null,
+        budget: d.budget || 0, revenue: d.revenue || 0,
+        countries: ((d.production_countries || []).map(x => x.name) || []).slice(0, 4), tagline: d.tagline || '' },
+      cast: ((c.cast || []).slice(0, 18)).map(p => ({ name: p.name, character: p.character, photo: tmdbImg(p.profile_path, 'w185') })),
+      studios: ((d.production_companies || []).slice(0, 6)).map(s => ({ name: s.name, logo: tmdbImg(s.logo_path, 'w185') })),
+      trailer: trailer ? { key: trailer.key, name: trailer.name, url: 'https://www.youtube.com/watch?v=' + trailer.key } : null,
+      slides: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w1280')),
+      shots: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w780')),
+      recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
+    };
+  },
 });
 
 app.whenReady().then(async () => {
