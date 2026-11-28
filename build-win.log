@@ -1,0 +1,34 @@
+  • electron-builder  version=25.1.8 os=10.0.26100
+  • artifacts will be published  reason=tag is defined tag=v1.4.0
+  • loaded configuration  file=package.json ("build" field)
+  • skipped dependencies rebuild  reason=npmRebuild is set to false
+  • packaging       platform=win32 arch=x64 electron=33.4.11 appOutDir=dist\win-unpacked
+  • downloading     url=https://github.com/electron/electron/releases/download/v33.4.11/electron-v33.4.11-win32-x64.zip size=115 MB parts=8
+  • downloaded      url=https://github.com/electron/electron/releases/download/v33.4.11/electron-v33.4.11-win32-x64.zip duration=544ms
+  • updating asar integrity executable resource  executablePath=dist\win-unpacked\Lumen.exe
+  • default Electron icon is used  reason=application icon is not set
+  • downloading     url=https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z size=5.6 MB parts=1
+  • downloaded      url=https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z duration=414ms
+  • signing with signtool.exe  path=dist\win-unpacked\Lumen.exe
+  • no signing info identified, signing is skipped  signHook=false cscInfo=null
+  • building        target=MSI arch=x64 file=dist\lumin-Hikari-1.4.0.msi
+  • downloading     url=https://github.com/electron-userland/electron-builder-binaries/releases/download/wix-4.0.0.5512.2/wix-4.0.0.5512.2.7z size=2.2 MB parts=1
+  • downloaded      url=https://github.com/electron-userland/electron-builder-binaries/releases/download/wix-4.0.0.5512.2/wix-4.0.0.5512.2.7z duration=383ms
+  ⨯ Exit code: 94. Command failed: C:\Users\runneradmin\AppData\Local\electron-builder\Cache\wix\wix-4.0.0.5512.2\light.exe -out D:\a\lumin-Hikari\lumin-Hikari\dist\lumin-Hikari-1.4.0.msi -v -spdb -sw1076 -dappDir=D:\a\lumin-Hikari\lumin-Hikari\dist\win-unpacked -pedantic -wx project.wixobj
+D:\a\lumin-Hikari\lumin-Hikari\dist\__msi-x64\project.wxs(141) : error LGHT0094 : The identifier 'Icon:LumenIcon.exe' could not be found. Ensure you have typed the reference correctly and that all the necessary inputs are provided to the linker.
+
+WiX Toolset Linker version 4.0.0.5512
+Copyright (c) .NET Foundation and contributors. All rights reserved.
+
+
+D:\a\lumin-Hikari\lumin-Hikari\dist\__msi-x64\project.wxs(141) : error LGHT0094 : The identifier 'Icon:LumenIcon.exe' could not be found. Ensure you have typed the reference correctly and that all the necessary inputs are provided to the linker.
+  failedTask=build stackTrace=Error: Exit code: 94. Command failed: C:\Users\runneradmin\AppData\Local\electron-builder\Cache\wix\wix-4.0.0.5512.2\light.exe -out D:\a\lumin-Hikari\lumin-Hikari\dist\lumin-Hikari-1.4.0.msi -v -spdb -sw1076 -dappDir=D:\a\lumin-Hikari\lumin-Hikari\dist\win-unpacked -pedantic -wx project.wixobj
+D:\a\lumin-Hikari\lumin-Hikari\dist\__msi-x64\project.wxs(141) : error LGHT0094 : The identifier 'Icon:LumenIcon.exe' could not be found. Ensure you have typed the reference correctly and that all the necessary inputs are provided to the linker.
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       WiX Toolset Linker version 4.0.0.5512
+Copyright (c) .NET Foundation and contributors. All rights reserved.
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       D:\a\lumin-Hikari\lumin-Hikari\dist\__msi-x64\project.wxs(141) : error LGHT0094 : The identifier 'Icon:LumenIcon.exe' could not be found. Ensure you have typed the reference correctly and that all the necessary inputs are provided to the linker.
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           at D:\a\lumin-Hikari\lumin-Hikari\node_modules\builder-util\src\util.ts:138:18
+    at ChildProcess.exithandler (node:child_process:430:5)
+    at ChildProcess.emit (node:events:524:28)
+    at maybeClose (node:internal/child_process:1104:16)
+    at Process.ChildProcess._handle.onexit (node:internal/child_process:304:5)
