@@ -13,7 +13,7 @@ const drawer = (title, els, auto) => { if (!dr.hidden && dr.dataset.k === title)
   els.forEach(el => { const b = document.createElement('button'); b.textContent = el.textContent.trim().replace(/\s+/g, ' ').slice(0, 90); b.onclick = () => { dr.hidden = true; AUTO = !!auto; el.click(); }; dr.appendChild(b); }); dr.hidden = false; };
 
 // play wrapper: remember stream, Discord, party
-const _p = play; play = async (s, t) => { ctx.s = s; ctx.t = t; await _p(s, t); api('rpc:set', { details: ctx.meta?.name || t, state: t, image: ctx.meta?.poster }).catch(() => {}); if (!applying) send({ t: 'load', s, title: t }); };
+const _p = play; play = async (...a) => { const [s, t] = a; ctx.s = s; ctx.t = t; await _p(...a); api('rpc:set', { details: ctx.meta?.name || t, state: t, image: ctx.meta?.poster }).catch(() => {}); if (!applying) send({ t: 'load', s, title: t }); };
 const _c = closePlayer; closePlayer = () => { _c(); pl.classList.remove('mini'); api('rpc:set', null).catch(() => {}); };
 $('#pback').onclick = () => closePlayer();
 
@@ -70,7 +70,7 @@ const _s = views.settings; views.settings = async () => { await _s(); const c = 
   $('#pjb').onclick = guard(async () => joinParty($('#pj').value.trim())); $('#cl').onclick = guard(async () => { await setCfg({ csPath: $('#cp').value.trim() }); await api('cs3:launch', $('#cp').value.trim()); }); $('#cf').onclick = guard(() => api('cs3:folder')); };
 
 // hero banner
-const _h = views.home; views.home = async () => { await _h(); try { const a = S.addons[0], c = (a.manifest.catalogs || []).find(c => !(c.extra || []).some(e => e.isRequired)), j = await api('stremio:catalog', a.base, c.type, c.id), m = j.metas.find(x => x.background && x.description);
+const _h = views.home; views.home = async () => { await _h(); if ($('.feat')) return; try { const a = S.addons[0], c = (a.manifest.catalogs || []).find(c => !(c.extra || []).some(e => e.isRequired)), j = await api('stremio:catalog', a.base, c.type, c.id), m = j.metas.find(x => x.background && x.description);
   if (m) { const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${m.background}')`; f.innerHTML = `<div><h1>${esc(m.name)}</h1><p>${esc(m.description)}</p><button class="btn">▶ Watch</button></div>`; f.querySelector('button').onclick = () => openDetail({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: a.base }); $('#view').insertBefore(f, $('#view').children[1]); } } catch {} };
 
 // keyboard navigation + drag-scroll + touch-friendly rows

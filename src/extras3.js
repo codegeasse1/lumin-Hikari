@@ -19,7 +19,7 @@ const _x3 = views.ext; views.ext = async () => {
 };
 
 const _h3 = views.home; views.home = async () => {
-  await _h3(); const v = $('#view'); const provs = (S.csProviders || []).filter(p => csActive().includes(p.name) && p.hasMainPage && (p.mainPage || []).length).slice(0, 3);
+  await _h3(); return; /* home engine rows now rendered by app.js feed */
   for (const p of provs) api('cs:main', p.name, p.mainPage[0].name, p.mainPage[0].data, p.mainPage[0].horizontalImages).then(rows => {
     if (tab !== 'home') return; const d = document.createElement('div');
     d.innerHTML = rows.filter(r => r.items.length).slice(0, 2).map(r => `<h2>${esc(r.name)} <span class="mute">· ${esc(p.name)}</span></h2><div class="row">${r.items.slice(0, 30).map(card).join('')}</div>`).join(''); v.appendChild(d); bindCards(d); }).catch(() => {});
@@ -47,7 +47,7 @@ const _x4 = views.ext; views.ext = async () => {
   box.querySelectorAll('[data-hp]').forEach(i => i.onchange = guard(() => setCfg({ hkActive: [...box.querySelectorAll('[data-hp]')].filter(x => x.checked).map(x => x.dataset.hp) })));
 };
 const _h4 = views.home; views.home = async () => {
-  await _h4(); const v = $('#view'), provs = (S.hkProviders || []).filter(p => hkActive().includes(p.id) && (p.catalogs || []).length).slice(0, 3);
+  await _h4(); return; /* home engine rows now rendered by app.js feed */
   for (const p of provs) for (const cat of p.catalogs.slice(0, 2)) api('hk:catalog', p.id, cat.id, 1).then(items => {
     if (tab !== 'home' || !items.length) return; const d = document.createElement('div');
     d.innerHTML = `<h2>${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span></h2><div class="row">${items.slice(0, 30).map(card).join('')}</div>`; v.appendChild(d); bindCards(d); }).catch(() => {});

@@ -4,11 +4,14 @@ const cheerio = require('cheerio');
 
 const dataDir = () => app.getPath('userData');
 const storeFile = () => path.join(dataDir(), 'store.json');
-const DEFAULT = { addons: [], scrapers: [], nuvio: [], cs3: [], settings: { tmdbKey: '' } };
+const DEFAULT = { addons: [], scrapers: [], nuvio: [], cs3: [], settings: { tmdbKey: '', hkAuto: true } };
 let store = DEFAULT;
 const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(), 'utf8')); store = { ...DEFAULT, ...saved, settings: { ...DEFAULT.settings, ...(saved.settings || {}) } }; } catch { store = { ...DEFAULT, settings: { ...DEFAULT.settings } }; } for (const k of ['addons', 'scrapers', 'nuvio', 'cs3']) if (!Array.isArray(store[k])) store[k] = []; };
 const save = () => fs.writeFileSync(storeFile(), JSON.stringify(store, null, 2));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+const TMDB_DEFAULT_KEY = '8265bd1679663a7ea12ac168da252d2c8';
+const tmdbKey = () => store.settings.tmdbKey || TMDB_DEFAULT_KEY;
+const tmdbImg = (p, size) => p ? `https://image.tmdb.org/t/p/${size || 'w500'}${p}` : '';
 
 async function http(url, opts = {}) {
   const r = await fetch(url, { ...opts, headers: { 'User-Agent': UA, ...(opts.headers || {}) }, signal: AbortSignal.timeout(20000) });
@@ -318,6 +321,27 @@ const handlers = {
   'open:external': (u) => shell.openExternal(u),
 };
 
+let playerOpen = false;
+Object.assign(handlers, {
+  'player:state': (open) => { playerOpen = !!open; return true; },
+  'tmdb:find': async (q, type, year) => {
+    const key = tmdbKey(), kind = type === 'movie' ? 'movie' : 'tv';
+    const j = await getJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(q)}${year ? `&year=${encodeURIComponent(year)}` : ''}`);
+    const r = (j.results || [])[0]; if (!r) throw new Error('TMDB: no match');
+    return { id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path), backdrop: tmdbImg(r.backdrop_path, 'original'), rating: r.vote_average, year: (r.release_date || r.first_air_date || '').slice(0, 4), overview: r.overview };
+  },
+  'tmdb:credits': async (id, type) => {
+    const key = tmdbKey(), kind = type === 'movie' ? 'movie' : 'tv';
+    const [c, d] = await Promise.all([getJson(`https://api.themoviedb.org/3/${kind}/${id}/credits?api_key=${encodeURIComponent(key)}`), getJson(`https://api.themoviedb.org/3/${kind}/${id}?api_key=${encodeURIComponent(key)}`).catch(() => ({}))]);
+    return { cast: ((c.cast || []).slice(0, 18)).map(p => ({ name: p.name, character: p.character, photo: tmdbImg(p.profile_path, 'w185') })), studios: ((d.production_companies || []).slice(0, 6)).map(s => ({ name: s.name, logo: tmdbImg(s.logo_path, 'w185') })) };
+  },
+  'tmdb:season': async (id, season) => {
+    const key = tmdbKey();
+    const j = await getJson(`https://api.themoviedb.org/3/tv/${id}/season/${season || 1}?api_key=${encodeURIComponent(key)}`);
+    return (j.episodes || []).map(e => ({ n: e.episode_number, name: e.name, still: tmdbImg(e.still_path, 'w300'), overview: e.overview }));
+  },
+});
+
 app.whenReady().then(async () => {
   load();
   if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} }
@@ -325,6 +349,7 @@ app.whenReady().then(async () => {
   setupHeaders();
   const win = new BrowserWindow({ width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#07080b', titleBarStyle: 'hidden', titleBarOverlay: { color: '#07080b', symbolColor: '#e8eaf0', height: 40 }, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
   win.setMenuBarVisibility(false); win.loadFile(path.join(__dirname, 'index.html'));
+  win.on('close', (e) => { if (playerOpen) { e.preventDefault(); win.webContents.send('player:close'); } });
 });
 app.on('window-all-closed', () => app.quit());
 
@@ -419,7 +444,7 @@ handlers['cs:main'] = async (provider, name, data, horiz) => (await csCall('main
 handlers['cs:details'] = async (provider, url) => {
   const d = await csCall('details', { provider, url }); if (!d) throw new Error('Provider returned no details'); const j = d.json || {}; let list = [];
   if (Array.isArray(j.episodes)) list = j.episodes; else if (j.episodes && typeof j.episodes === 'object') for (const [k, v] of Object.entries(j.episodes)) list.push(...(v || []).map(e => ({ ...e, _dub: k })));
-  const eps = list.map(e => ({ id: e.data, title: `${e.season != null ? 'S' + e.season : ''}${e.episode != null ? 'E' + e.episode : ''} ${e.name || ''}${e._dub ? ' · ' + e._dub : ''}`.trim() || 'Episode' }));
+  const eps = list.map(e => ({ id: e.data, image: e.posterUrl || null, title: `${e.season != null ? 'S' + e.season : ''}${e.episode != null ? 'E' + e.episode : ''} ${e.name || ''}${e._dub ? ' · ' + e._dub : ''}`.trim() || 'Episode' }));
   if (!eps.length && j.dataUrl) eps.push({ id: j.dataUrl, title: j.name });
   return { meta: { name: j.name, poster: j.posterUrl, description: j.plot, year: j.year, genres: j.tags || [], type: /movie/i.test(j.type || '') ? 'movie' : 'series' }, eps };
 };
@@ -516,7 +541,7 @@ handlers['hk:details'] = async (provider, mediaId) => {
   const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };
   const meta = await hkCall('meta', { provider, media: m }); keep(hkMedia, provider + '|' + mediaId, meta);
   const eps = await hkCall('episodes', { provider, media: meta });
-  const list = (eps || []).map(e => { const eid = `${e.season}:${e.number}:${e.id}`; keep(hkEps, `${provider}|${mediaId}|${eid}`, e); return { id: eid, title: `S${e.season}E${e.number}${e.name ? ' · ' + e.name : ''}` }; });
+  const list = (eps || []).map(e => { const eid = `${e.season}:${e.number}:${e.id}`; keep(hkEps, `${provider}|${mediaId}|${eid}`, e); return { id: eid, title: `S${e.season}E${e.number}${e.name ? ' · ' + e.name : ''}`, image: e.image || null }; });
   if (!list.length) list.push({ id: '__single__', title: meta.title || 'Play' });
   return { meta: { name: meta.title, poster: meta.posterUrl, description: meta.overview, year: meta.year, genres: meta.genres || [], type: meta.type === 'MOVIE' ? 'movie' : 'series' }, eps: list };
 };
@@ -528,5 +553,5 @@ handlers['hk:streams'] = async (provider, mediaId, eid) => {
     if (s.ytId) o.externalUrl = 'https://www.youtube.com/watch?v=' + s.ytId; else if (s.isTorrent || s.infoHash) { o.infoHash = s.infoHash; o.fileIdx = s.fileIdx; o.sources = (s.trackers || []).map(t => 'tracker:' + t); }
     else if (s.externalUrl) o.externalUrl = s.url; else o.url = s.url; return o; });
 };
-app.whenReady().then(() => { if (store.settings.hkAuto) hkStart().catch(() => {}); });
+app.whenReady().then(() => { if (store.settings.hkAuto !== false && (store.hikari || []).length) hkStart().catch(() => {}); });
 app.on('before-quit', () => { try { hkProc && hkProc.kill(); } catch {} });

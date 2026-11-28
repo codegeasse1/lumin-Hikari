@@ -2,7 +2,7 @@
 const LS = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set: (k, v) => localStorage.setItem(k, JSON.stringify(v)) };
 let ctx = {}; const origLoad = loadStreams, origPlay = play, origHome = views.home;
 
-loadStreams = async (meta, id, title) => { ctx = { meta, id, title }; return origLoad(meta, id, title); };
+loadStreams = async (...a) => { ctx = { meta: a[0], id: a[1], title: a[2] }; return origLoad(...a); };
 
 play = async (s, title) => {
   if (s.infoHash && !s.url) {
