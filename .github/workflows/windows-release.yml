@@ -21,7 +21,8 @@ jobs:
       - name: Install JS deps
         run: npm install
       - name: Build hikari-runner engine
-        run: .\hikari-runner\gradlew.bat installDist
+        working-directory: hikari-runner
+        run: .\gradlew.bat installDist
       - name: Build Windows installers (exe + msi)
         run: npx electron-builder --win
         env:
