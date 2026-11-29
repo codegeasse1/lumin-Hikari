@@ -10,11 +10,11 @@ const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(),
   // Reconcile: files downloaded earlier count as installed even if the flag was lost.
   try { for (const r of store.cs3 || []) for (const p of r.plugins || []) { if (!p.installed && fs.existsSync(path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`))) p.installed = true; } } catch {}
   try { for (const r of store.hikari || []) for (const p of r.plugins || []) { if (!p.installed && fs.existsSync(path.join(dataDir(), 'hikari', String(p.name).replace(/[^\w.-]+/g, '_') + '.jar'))) p.installed = true; } } catch {}
-  try { tmdbBuiltInDead = !!store.settings.tmdbBuiltInDead; } catch {}
 };
 const save = () => fs.writeFileSync(storeFile(), JSON.stringify(store, null, 2));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 const TMDB_DEFAULT_KEY = '8265bd1679663a7ea12ac168da252d2c8';
+const TMDB_BUILTINS = ['68e094699525b18a70bab2f86b1fa706', '439c478a771f35c05022f9feabcca01c'];
 // ---- App log (Settings viewer + save-as-txt). Ring buffer, survives tab switches. ----
 const LOG_CAP = 600;
 const logBuf = [];
@@ -34,8 +34,24 @@ try {
 try { process.on('uncaughtException', (e) => logErr('uncaughtException:', (e && e.stack) || e)); } catch {}
 try { process.on('unhandledRejection', (e) => logErr('unhandledRejection:', (e && e.stack) || e)); } catch {}
 // Remembers a dead built-in TMDB key so we skip straight to the keyless fallback.
-let tmdbBuiltInDead = !!(store.settings && store.settings.tmdbBuiltInDead);
 const tmdbKey = () => store.settings.tmdbKey || TMDB_DEFAULT_KEY;
+const tmdbDead = () => { try { return Array.isArray(store.settings.tmdbDead) ? store.settings.tmdbDead : []; } catch { return []; } };
+// User key first; otherwise the project's own built-in keys, minus any rejected (401) ones.
+const tmdbKeys = () => { const u = (store.settings.tmdbKey || '').trim(); if (u) return [u]; const dead = new Set(tmdbDead()); return TMDB_BUILTINS.filter(k => !dead.has(k)); };
+const tmdbNoteDead = (key) => { try { const d = new Set(tmdbDead()); if (!d.has(key)) { d.add(key); store.settings.tmdbDead = [...d]; save(); } } catch {} logErr('TMDB key rejected (401): ' + String(key).slice(0, 6) + '… — removed from rotation. Add your own TMDB v3 key in Settings to use TMDB directly.'); };
+// One TMDB GET with automatic key rotation: 401 retires a key and tries the next.
+async function tmdbGet(tpath, params = {}) {
+  const keys = tmdbKeys();
+  if (!keys.length) throw new Error('TMDB: every key was rejected. Add your own TMDB v3 key in Settings.');
+  let last = null;
+  for (const key of keys) {
+    try {
+      const qs = new URLSearchParams({ ...params, api_key: key }).toString();
+      return await getJson(`https://api.themoviedb.org/3${tpath}?${qs}`);
+    } catch (e) { last = e; if (/401|Invalid API key/i.test(e.message || '')) tmdbNoteDead(key); }
+  }
+  throw last || new Error('TMDB request failed');
+}
 const tmdbImg = (p, size) => p ? `https://image.tmdb.org/t/p/${size || 'w500'}${p}` : '';
 
 // ---- Zero-setup runtimes: bundled JRE + prebuilt engines (no JDK, no paths) ----
@@ -335,9 +351,7 @@ const nuvio = {
   async tmdbFor(rawId, type) {
     if (/^tmdb:/i.test(rawId)) return rawId.slice(5).split(':')[0];
     if (/^\d+$/.test(rawId)) return rawId;
-    const key = tmdbKey();
-    if (!key || tmdbBuiltInDead) throw new Error('IMDb ID needs a TMDB lookup: the built-in key is down, add your own TMDB v3 key in Settings (tmdb:<id> IDs work without it)');
-    const j = await getJson(`https://api.themoviedb.org/3/find/${encodeURIComponent(rawId)}?external_source=imdb_id&api_key=${encodeURIComponent(key)}`);
+    const j = await tmdbGet(`/find/${encodeURIComponent(rawId)}`, { external_source: 'imdb_id' });
     const rows = (type === 'movie' ? j.movie_results : j.tv_results) || [];
     if (!rows[0]) throw new Error(`TMDB could not resolve IMDb ID ${rawId}`);
     return String(rows[0].id);
@@ -401,7 +415,7 @@ function setupHeaders() {
 const handlers = {
   'store:get': () => store,
   'settings:set': (s) => { const had = store.settings.tmdbKey; store.settings = { ...store.settings, ...s };
-    if ('tmdbKey' in s && s.tmdbKey !== had) { tmdbBuiltInDead = false; try { delete store.settings.tmdbBuiltInDead; } catch {} logInfo('TMDB key changed — TMDB will be retried.'); }
+    if ('tmdbKey' in s && s.tmdbKey !== had) { try { delete store.settings.tmdbDead; } catch {} logInfo('TMDB key changed — dead-key list cleared, TMDB will be retried.'); }
     save(); return store.settings; },
   'remove': (kind, key) => { const k = { addon: ['addons', 'base'], scraper: ['scrapers', 'name'], nuvio: ['nuvio', 'base'], cs3: ['cs3', 'url'], hikari: ['hikari', 'url'] }[kind]; if (!k) throw new Error('Unknown item type: ' + kind); store[k[0]] = (store[k[0]] || []).filter(x => x[k[1]] !== key); save(); return store; },
   'stremio:add': stremio.add, 'stremio:catalog': stremio.catalog, 'stremio:meta': stremio.meta, 'stremio:streams': stremio.streams,
@@ -464,35 +478,30 @@ Object.assign(handlers, {
   // Unified detail enrichment: TMDB when a working key exists (user key first,
   // built-in second), otherwise a keyless fallback (IMDb suggest -> Cinemeta)
   // so EVERY title from EVERY extension still gets cast/trailer/backdrops.
-  'meta:full': async (name, type, year, imdbId) => {
+  'meta:full': async (name, type, year, imdbId, tmdbId) => {
     const kind = type === 'movie' ? 'movie' : 'tv';
-    const userKey = (store.settings && store.settings.tmdbKey || '').trim();
-    const keys = userKey ? [userKey] : (tmdbBuiltInDead ? [] : [TMDB_DEFAULT_KEY]);
-    for (const key of keys) {
-      try {
-        const q = encodeURIComponent(name || '');
-        let id = null;
-        if (imdbId && /^tt\d+$/i.test(imdbId)) {
-          try { const f = await getJson(`https://api.themoviedb.org/3/find/${imdbId}?external_source=imdb_id&api_key=${encodeURIComponent(key)}`);
-            const rows = kind === 'movie' ? f.movie_results : f.tv_results; if (rows && rows[0]) id = rows[0].id; } catch {}
+    try {
+      let id = (tmdbId != null && /^\d+$/.test(String(tmdbId))) ? Number(tmdbId) : null;
+      if (!id && imdbId && /^tt\d+$/i.test(imdbId)) {
+        try { const f = await tmdbGet(`/find/${imdbId}`, { external_source: 'imdb_id' });
+          const rows = kind === 'movie' ? f.movie_results : f.tv_results; if (rows && rows[0]) id = rows[0].id; } catch {}
+      }
+      if (!id) {
+        let r = null;
+        for (const y of (year ? [String(year), ''] : [''])) {
+          const j = await tmdbGet(`/search/${kind}`, { query: name || '', ...(y ? { year: y } : {}) });
+          if ((j.results || []).length) { r = j.results[0]; break; }
         }
-        if (!id) {
-          let r = null;
-          for (const y of (year ? [String(year), ''] : [''])) {
-            try { const j = await getJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(key)}&query=${q}${y ? `&year=${encodeURIComponent(y)}` : ''}`);
-              if ((j.results || []).length) { r = j.results[0]; break; } } catch (e) { if (/401|Invalid API key/i.test(e.message)) throw e; }
-          }
-          if (!r) { if (!year) throw new Error('TMDB: no match'); else continue; }
-          id = r.id;
-        }
-        const base = `https://api.themoviedb.org/3/${kind}/${id}?api_key=${encodeURIComponent(key)}`;
-        const [d, c, v, im, rc] = await Promise.all([
-          getJson(base),
-          getJson(`${base}/credits?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
-          getJson(`${base}/videos?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
-          getJson(`${base}/images?api_key=${encodeURIComponent(key)}&include_image_language=en,null`).catch(() => ({})),
-          getJson(`${base}/recommendations?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
-        ]);
+        if (!r) throw new Error('TMDB: no match');
+        id = r.id;
+      }
+      const [d, c, v, im, rc] = await Promise.all([
+        tmdbGet(`/${kind}/${id}`),
+        tmdbGet(`/${kind}/${id}/credits`).catch(() => ({})),
+        tmdbGet(`/${kind}/${id}/videos`).catch(() => ({})),
+        tmdbGet(`/${kind}/${id}/images`, { include_image_language: 'en,null' }).catch(() => ({})),
+        tmdbGet(`/${kind}/${id}/recommendations`).catch(() => ({})),
+      ]);
         const trailer = ((v.results || []).find(x => x.type === 'Trailer' && x.site === 'YouTube') || (v.results || []).find(x => x.site === 'YouTube'));
         const runtime = type === 'movie' ? (d.runtime || null) : ((d.episode_run_time || [])[0] || null);
         return {
@@ -511,14 +520,7 @@ Object.assign(handlers, {
           shots: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w780')),
           recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
         };
-      } catch (e) {
-        if (/401|Invalid API key/i.test(e.message || '')) {
-          logErr('TMDB key rejected (401) — falling back to keyless metadata. Put your own TMDB v3 key in Settings to use TMDB directly.');
-          if (key === TMDB_DEFAULT_KEY) { tmdbBuiltInDead = true; try { store.settings.tmdbBuiltInDead = true; save(); } catch {} }
-          else throw new Error('Your TMDB key was rejected (401). Check it in Settings.');
-        } else logErr('meta:full TMDB path failed:', e.message);
-      }
-    }
+      } catch (e) { logErr('meta:full TMDB path failed:', e.message); }
     // ---- Keyless fallback: IMDb suggest (no key) -> Cinemeta (no key, TMDB-sourced) ----
     logInfo(`meta:full keyless fallback for "${name}" (${type}${year ? ' ' + year : ''})`);
     try {
@@ -547,14 +549,10 @@ Object.assign(handlers, {
   },
   // Episode stills for a TV season: TMDB when possible, else Cinemeta thumbnails.
   'meta:season': async (tmdbId, season, type, imdbId, name) => {
-    const userKey = (store.settings && store.settings.tmdbKey || '').trim();
-    const keys = userKey ? [userKey] : (tmdbBuiltInDead ? [] : [TMDB_DEFAULT_KEY]);
-    for (const key of keys) {
-      try {
-        const j = await getJson(`https://api.themoviedb.org/3/tv/${tmdbId}/season/${season || 1}?api_key=${encodeURIComponent(key)}`);
-        return (j.episodes || []).map(e => ({ n: e.episode_number, name: e.name, still: tmdbImg(e.still_path, 'w300'), overview: e.overview }));
-      } catch (e) { if (/401|Invalid API key/i.test(e.message || '')) { tmdbBuiltInDead = true; try { store.settings.tmdbBuiltInDead = true; save(); } catch {} } }
-    }
+    try {
+      const j = await tmdbGet(`/tv/${tmdbId}/season/${season || 1}`);
+      return (j.episodes || []).map(e => ({ n: e.episode_number, name: e.name, still: tmdbImg(e.still_path, 'w300'), overview: e.overview }));
+    } catch (e) { logErr('meta:season TMDB path failed:', e.message); }
     try {
       const cm = await getJson(`https://v3-cinemeta.strem.io/meta/series/${imdbId}.json`);
       const vids = ((cm.meta || {}).videos || []).filter(v => !season || Number(v.season) === Number(season));
@@ -573,8 +571,31 @@ Object.assign(handlers, {
     try { out.csArgs = bundledCsEngineArg(); } catch (e) { out.csErr = e.message; }
     try { out.hkLib = bundledHkLib(); out.hkExists = !!out.hkLib && fs.existsSync(out.hkLib); } catch (e) { out.hkErr = e.message; }
     try { out.dataDir = dataDir(); out.cs3dir = fs.existsSync(path.join(dataDir(), 'cs3')); out.hkdir = fs.existsSync(path.join(dataDir(), 'hikari')); } catch {}
-    out.platform = process.platform; out.tmdbBuiltInDead = tmdbBuiltInDead;
+    out.platform = process.platform; out.tmdbDeadKeys = tmdbDead(); out.tmdbKeyCount = tmdbKeys().length;
     return out;
+  },
+  // Nuvio catalogue rows (same concept as Hikari Android's NuvioScraper rows):
+  // TMDB discover shelves; streams still resolve through installed Nuvio scrapers.
+  'nuvio:rows': () => ([
+    { id: 'trend', title: 'Trending', path: '/trending/all/week', type: 'all', params: {} },
+    { id: 'popmov', title: 'Popular Movies', path: '/movie/popular', type: 'movie', params: {} },
+    { id: 'topmov', title: 'Top Rated Movies', path: '/movie/top_rated', type: 'movie', params: {} },
+    { id: 'nowmov', title: 'In Cinemas', path: '/movie/now_playing', type: 'movie', params: {} },
+    { id: 'popser', title: 'Popular Series', path: '/tv/popular', type: 'series', params: {} },
+    { id: 'topser', title: 'Top Rated Series', path: '/tv/top_rated', type: 'series', params: {} },
+    { id: 'airser', title: 'Airing Today', path: '/tv/airing_today', type: 'series', params: {} },
+    { id: 'anime', title: 'Popular Anime', path: '/discover/tv', type: 'series', params: { with_genres: '16', with_origin_country: 'JP', sort_by: 'popularity.desc' } },
+  ]),
+  'nuvio:catalog': async (rowId, page) => {
+    const rows = handlers['nuvio:rows']();
+    const def = rows.find(r => r.id === rowId) || rows[0];
+    const j = await tmdbGet(def.path, { ...def.params, page: Math.max(1, page || 1) });
+    return ((j.results || []).filter(r => r.media_type !== 'person')).map(r => {
+      const isTv = def.type === 'series' || r.media_type === 'tv' || (!r.title && !!r.name);
+      return { id: `tmdb:${r.id}`, tmdb: r.id, name: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'),
+        backdrop: tmdbImg(r.backdrop_path, 'w780'), type: isTv ? 'series' : 'movie',
+        year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average, overview: r.overview };
+    });
   },
 });
 
@@ -582,7 +603,7 @@ app.whenReady().then(async () => {
   load();
   if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} }
   for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, async (_, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (e) { if (!/no match|not found|No .* found|no streams/i.test(e.message || '')) logErr(`[${ch}]`, e.message); return { ok: false, error: e.message }; } });
-  logInfo('Lumen started. Built-in TMDB key status:', tmdbBuiltInDead ? 'known-dead, keyless fallback active' : 'assumed ok');
+  logInfo('Lumen started. TMDB keys available:', tmdbKeys().length);
   setupHeaders();
   const win = new BrowserWindow({ width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#07080b', titleBarStyle: 'hidden', titleBarOverlay: { color: '#07080b', symbolColor: '#e8eaf0', height: 40 }, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
   win.setMenuBarVisibility(false); win.loadFile(path.join(__dirname, 'index.html'));
@@ -679,7 +700,7 @@ handlers['cs:start'] = csStart;
 handlers['cs:stop'] = () => { if (csProc) csProc.kill(); return true; };
 handlers['cs:status'] = () => ({ running: !!csProc, providers: csProviders, err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
 handlers['cs:search'] = async (provider, q) => (await csCall('search', { provider, query: q, page: 1 })).map(csItem(provider));
-handlers['cs:main'] = async (provider, name, data, horiz) => (await csCall('main', { provider, page: 1, name, data, horizontalImages: !!horiz })).map(r => ({ name: r.name, items: r.list.map(csItem(provider)) }));
+handlers['cs:main'] = async (provider, name, data, horiz, page) => (await csCall('main', { provider, page: page || 1, name, data, horizontalImages: !!horiz })).map(r => ({ name: r.name, items: r.list.map(csItem(provider)) }));
 handlers['cs:details'] = async (provider, url) => {
   const d = await csCall('details', { provider, url }); if (!d) throw new Error('Provider returned no details'); const j = d.json || {}; let list = [];
   if (Array.isArray(j.episodes)) list = j.episodes; else if (j.episodes && typeof j.episodes === 'object') for (const [k, v] of Object.entries(j.episodes)) list.push(...(v || []).map(e => ({ ...e, _dub: k })));
@@ -706,7 +727,20 @@ handlers['cs3:install'] = async (repoUrl, name) => {
   return r;
 };
 handlers['store:get'] = () => ({ ...store, csProviders, hkProviders, hikari: store.hikari || [] });
-app.whenReady().then(() => { if (store.settings.csAuto !== false && (bundledCsEngineArg() || store.settings.csRepo)) { logInfo('Auto-starting CloudStream engine…'); csStart().then(() => logInfo(`CloudStream engine live (${csProviders.length} providers)`)).catch((e) => logErr('CloudStream auto-start failed:', e.message)); } });
+// Engines start automatically and keep retrying in the background — the user never starts them by hand.
+function autoStart(kind, fn, okMsg) {
+  let tries = 0;
+  const attempt = () => {
+    tries++;
+    fn().then(() => logInfo(okMsg())).catch((e) => {
+      logErr(kind + ' auto-start attempt ' + tries + ' failed:', e.message);
+      if (tries < 8) setTimeout(attempt, 15000 * tries);
+      else logErr(kind + ' engine still down after ' + tries + ' tries. It will retry on next launch; Start button in Extensions is the manual fallback.');
+    });
+  };
+  attempt();
+}
+app.whenReady().then(() => { if (store.settings.csAuto !== false && (bundledCsEngineArg() || store.settings.csRepo)) { logInfo('Auto-starting CloudStream engine…'); autoStart('CloudStream', csStart, () => `CloudStream engine live (${csProviders.length} providers)`); } });
 app.on('before-quit', () => { try { csProc && csProc.kill(); } catch {} });
 
 // ---- Hikari extension host (.jar extensions via the standalone hikari-runner) ----
@@ -811,5 +845,5 @@ handlers['hk:streams'] = async (provider, mediaId, eid) => {
     if (s.ytId) o.externalUrl = 'https://www.youtube.com/watch?v=' + s.ytId; else if (s.isTorrent || s.infoHash) { o.infoHash = s.infoHash; o.fileIdx = s.fileIdx; o.sources = (s.trackers || []).map(t => 'tracker:' + t); }
     else if (s.externalUrl) o.externalUrl = s.url; else o.url = s.url; return o; });
 };
-app.whenReady().then(() => { if (store.settings.hkAuto !== false) { logInfo('Auto-starting Hikari engine…'); hkStart().then(() => logInfo(`Hikari engine live (${hkProviders.length} providers)`)).catch((e) => logErr('Hikari auto-start failed:', e.message)); } });
+app.whenReady().then(() => { if (store.settings.hkAuto !== false) { logInfo('Auto-starting Hikari engine…'); autoStart('Hikari', hkStart, () => `Hikari engine live (${hkProviders.length} providers)`); } });
 app.on('before-quit', () => { try { hkProc && hkProc.kill(); } catch {} });

@@ -39,8 +39,7 @@ jobs:
           }
           Get-ChildItem jre/bin/java.exe | Select-Object FullName, Length
           & jre/bin/java.exe -version
-      - name: Prebuild CloudStream engine (best effort, never fails the release)
-        continue-on-error: true
+      - name: Prebuild CloudStream engine (must contain the bridge main class)
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path 'cs-engine/lumen-bridge.args') { Write-Host 'cs-engine already present, skipping'; exit 0 }
@@ -51,7 +50,9 @@ jobs:
           $g = Get-Content cloudstream-bridge/bridge.gradle.kts.txt -Raw
           if (-not (Select-String -Path cs-src/desktop-app/build.gradle.kts -Pattern 'writeBridgeArgs' -Quiet)) { Add-Content cs-src/desktop-app/build.gradle.kts $g }
           Push-Location cs-src
-          .\gradlew.bat desktop-app:writeBridgeArgs
+          # Build the module jar FIRST so the bridge classes exist (a fresh clone has no compiled output,
+          # and the old script silently skipped those classpath entries — shipping a hollow engine).
+          .\gradlew.bat desktop-app:jar desktop-app:writeBridgeArgs
           Pop-Location
           $argsFile = 'cs-src/desktop-app/build/lumen-bridge.args'
           $text = Get-Content $argsFile -Raw
@@ -64,14 +65,29 @@ jobs:
           foreach ($j in $jars) {
             $j = $j.Trim()
             if (-not $j -or -not (Test-Path $j)) { continue }
+            # Compiled-output dirs are covered by the module jar below — copying raw classes dirs breaks the layout.
+            if ((Test-Path $j -PathType Container) -and $j -match 'cs-src[\\/]desktop-app[\\/]build') { continue }
+            if (Test-Path $j -PathType Container) { continue }
             $base = Split-Path $j -Leaf
             if ($seen.ContainsKey($base)) { $n = $seen[$base] + 1; $seen[$base] = $n; $base = [IO.Path]::GetFileNameWithoutExtension($base) + "-$n" + [IO.Path]::GetExtension($base) }
             else { $seen[$base] = 0 }
             Copy-Item $j (Join-Path 'cs-engine/lib' $base) -Force
             $rel += "lib/$base"
           }
+          foreach ($bj in Get-ChildItem cs-src/desktop-app/build/libs/*.jar) {
+            if ($bj.Name -match 'sources|javadoc') { continue }
+            Copy-Item $bj.FullName (Join-Path 'cs-engine/lib' $bj.Name) -Force
+            $rel += "lib/$($bj.Name)"
+          }
           $cp = $rel -join ';'
           Set-Content cs-engine/lumen-bridge.args "-Xmx1g`n-Djava.security.manager=allow`n-Djava.awt.headless=true`n-Dfile.encoding=UTF-8`n-cp`n`"$cp`"`ncom.lagradost.cloudstream3.desktop.bridge.LumenBridgeMain`n" -Encoding Ascii
+          # Hard verification: the bundle MUST contain the bridge main class, or the release stops here.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $found = $false
+          foreach ($lj in Get-ChildItem cs-engine/lib/*.jar) {
+            try { $z = [IO.Compression.ZipFile]::OpenRead($lj.FullName); if ($z.Entries.FullName -contains 'com/lagradost/cloudstream3/desktop/bridge/LumenBridgeMain.class') { $found = $true; Write-Host "bridge class in $($lj.Name)" }; $z.Dispose() } catch {}
+          }
+          if (-not $found) { throw 'cs-engine bundle is missing LumenBridgeMain.class — refusing to ship a hollow engine' }
           $njar = (Get-ChildItem cs-engine/lib/*.jar).Count
           Write-Host "cs-engine OK: $njar jars, args bytes=$((Get-Item cs-engine/lumen-bridge.args).Length)"
           Get-ChildItem cs-engine | Select-Object Name, Length

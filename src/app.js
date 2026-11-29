@@ -5,7 +5,7 @@ const toast = (m) => { const t = $('#toast'); t.textContent = m; t.className = '
 const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message); } };
 const refresh = async () => { S = await api('store:get'); };
 
-const card = (m) => `<div class="card" tabindex="0" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
+const card = (m) => `<div class="card" tabindex="0" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
 const bindCards = (root) => root.querySelectorAll('.card').forEach(c => { c.onclick = () => openDetail(JSON.parse(c.dataset.m)); c.onkeydown = (e) => { if (e.key === 'Enter') openDetail(JSON.parse(c.dataset.m)); }; });
 
 // ---------- providers / feed ----------
@@ -78,32 +78,64 @@ async function viewHome() {
   v.innerHTML = `<div class="homebar"><h1>Discover</h1><button class="provpill" id="provpill"><span class="dot"></span>${esc(selName)} ▾</button></div><div id="rows"><div class="empty">Loading…</div></div>`;
   $('#provpill').onclick = openProvDialog;
   const rows = $('#rows'); let html = '', hero = null;
-  const push = (title, items) => {
+  const rowLoaders = [];
+  const push = (title, items, loader) => {
     if (!(items && items.length)) return;
-    if (!hero) { const h = items.find(x => x.background); if (h) hero = h; }
-    html += `<h2>${title}</h2><div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows);
+    if (!hero) hero = items.find(x => x.background) || items[0];
+    let btn = '';
+    if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); btn = ` <button class="btn sm ghost" data-showall="${idx}">Show all</button>`; }
+    html += `<h2>${title}${btn}</h2><div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows);
   };
+  const bindShowAll = (root) => root.querySelectorAll('[data-showall]').forEach(b => b.onclick = () => openShowAll(b.closest('h2').textContent.replace('Show all', '').trim(), rowLoaders[+b.dataset.showall]));
+  // Full-grid overlay with unlimited pagination for any row.
+  async function openShowAll(title, loader) {
+    if (!loader) return;
+    const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
+    modal.innerHTML = `<div class="sheet" style="width:min(1100px,94vw)"><div class="flex"><h1 style="font-size:22px" class="sp">${esc(title)}</h1><button class="btn sm ghost" id="saclose">✕ Close</button></div><div class="grid" id="sagrid"></div><div class="empty" id="saload">Loading…</div></div>`;
+    $('#saclose').onclick = () => modal.hidden = true;
+    const grid = $('#sagrid'), seen = new Set(); let page = 0, loading = false, done = false;
+    const more = async () => {
+      if (loading || done || modal.hidden || !document.body.contains(grid)) return; loading = true; page++;
+      try {
+        const items = (await loader(page)) || [];
+        const fresh = items.filter(x => { const k = (x.tmdb ? 't' + x.tmdb : (x.src || '') + '|' + x.id); if (seen.has(k)) return false; seen.add(k); return true; });
+        if (!items.length || !fresh.length) { done = true; $('#saload').textContent = seen.size ? 'End of catalogue.' : 'Nothing here.'; }
+        else { grid.insertAdjacentHTML('beforeend', fresh.map(card).join('')); bindCards(grid); $('#saload').textContent = 'Scroll for more…'; }
+      } catch (e) { done = true; $('#saload').textContent = e.message; }
+      loading = false;
+    };
+    modal.querySelector('.sheet').onscroll = (e) => { const el = e.target; if (el.scrollHeight - el.scrollTop - el.clientHeight < 900) more(); };
+    await more(); await more();
+  }
   const showHero = () => {
     if (!hero || $('.feat')) return;
-    const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${hero.background}')`;
+    const bg = hero.background || hero.poster;
+    if (!bg) return;
+    const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${bg}')`;
     f.innerHTML = `<div><span class="tag">${esc(hero.provider || 'Featured')}</span><h1>${esc(hero.name)}</h1><p>${esc(hero.description || '')}</p><button class="btn">▶ Watch Now</button></div>`;
     f.querySelector('button').onclick = () => openDetail({ id: hero.id, type: hero.type, name: hero.name, poster: hero.poster, base: hero.base, src: hero.src });
     $('#view').insertBefore(f, $('#rows'));
   };
   const strem = (S.addons || []).filter(a => (a.manifest.catalogs || []).length);
+  // Stremio row loader with skip-based pages for Show-all.
+  const stLoader = (a, c) => async (page) => {
+    const extra = page > 1 ? `skip=${(page - 1) * 100}` : undefined;
+    const j = await api('stremio:catalog', a.base, c.type, c.id, extra);
+    return (j.metas || []).map(m => ({ ...m, base: a.base, provider: a.manifest.name }));
+  };
   if (sel === 'all' || multiOn()) {
     for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
-      try { const j = await api('stremio:catalog', a.base, c.type, c.id); if (!(j.metas || []).length) continue;
-        push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, (j.metas || []).map(m => ({ ...m, base: a.base, provider: a.manifest.name }))); showHero(); } catch {}
+      try { const items = await stLoader(a, c)(1); if (!items.length) continue;
+        push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, items, stLoader(a, c)); showHero(); } catch {}
     }
     for (const f of orderedFeed()) {
       try {
         if (f.kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === f.id); if (!p || !p.hasMainPage || !(p.mainPage || []).length) continue;
           const mp = p.mainPage[0], rs = await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages);
-          for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items);
+          for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []));
         } else { const p = (S.hkProviders || []).find(x => x.id === f.id); if (!p || !(p.catalogs || []).length) continue;
           const cat = p.catalogs[0], items = await api('hk:catalog', p.id, cat.id, 1);
-          push(`${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`, items);
+          push(`${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`, items, async (pg) => api('hk:catalog', p.id, cat.id, pg));
         }
       } catch {}
       if (tab !== 'home') return;
@@ -113,17 +145,26 @@ async function viewHome() {
     if (kind === 'st') {
       const a = (S.addons || []).find(x => x.base === id);
       if (a) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
-        try { const j = await api('stremio:catalog', a.base, c.type, c.id); if (!(j.metas || []).length) continue;
-          push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, (j.metas || []).map(m => ({ ...m, base: a.base, provider: a.manifest.name }))); showHero(); } catch {}
+        try { const items = await stLoader(a, c)(1); if (!items.length) continue;
+          push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c)); showHero(); } catch {}
         if (tab !== 'home') return;
       }
     } else if (kind === 'nv') {
-      rows.innerHTML = '<div class="empty">This Nuvio provider has no home catalogs — open Search and type a movie or series name to use it.</div>';
+      // Nuvio providers get TMDB catalogue shelves (like Hikari Android); streams resolve via the scrapers.
+      const prov = installedProviders().find(p => PKEY(p.kind, p.id) === sel);
+      try {
+        const defs = await api('nuvio:rows');
+        for (const def of defs.slice(0, 6)) {
+          try { const items = await api('nuvio:catalog', def.id, 1); if (!items.length) continue;
+            push(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, items.map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' }))); showHero(); } catch {}
+          if (tab !== 'home') return;
+        }
+      } catch {}
     } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
       if (p && p.hasMainPage) {
         for (const mp of (p.mainPage || []).slice(0, 3)) {
           try { const rs = await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages);
-            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items); } catch {}
+            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch {}
           if (tab !== 'home') return;
         }
       } else {
@@ -133,7 +174,7 @@ async function viewHome() {
       const live = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
       if (live) {
         for (const cat of (live.catalogs || []).slice(0, 3)) {
-          try { push(`${esc(cat.name)} <span class="mute">· ${esc(live.name)}</span>`, await api('hk:catalog', live.id, cat.id, 1)); } catch {}
+          try { push(`${esc(cat.name)} <span class="mute">· ${esc(live.name)}</span>`, await api('hk:catalog', live.id, cat.id, 1), async (pg) => api('hk:catalog', live.id, cat.id, pg)); } catch {}
           if (tab !== 'home') return;
         }
       } else {
@@ -160,7 +201,7 @@ async function openProvDialog() {
   const types = [['movie', 'Movies'], ['series', 'Series'], ['anime', 'Anime'], ['doc', 'Docs'], ['live', 'Live']];
   const match = (p) => !typeF || (p.types || []).some(t => String(t).toLowerCase().includes(typeF)) || (!(p.types || []).length);
   const sub = (p) => {
-    if (p.kind === 'nv') return 'nuvio · search + streams';
+    if (p.kind === 'nv') return 'nuvio · catalogs + streams';
     if (p.kind === 'st') return `stremio · ${p.cats.length} catalogs`;
     if (p.live) return `${esc(p.sub)} · ${p.cats.length} catalogs`;
     return `${esc(p.sub)} · installed (engine starting…)`;
@@ -225,13 +266,26 @@ async function openDetail(m) {
     let meta = m, eps = [];
     const fromRec = m.src === 'tmdb:rec';
     const isCS = !fromRec && !!(m.src && m.src.startsWith('cs:')), isHK = !fromRec && !!(m.src && m.src.startsWith('hk:'));
+    const isTMDB = !fromRec && !isCS && !isHK && !!(m.tmdb || (m.src && String(m.src).startsWith('tmdb:')) || /^tmdb:\d+/.test(String(m.id || '')));
     const prov = isCS ? m.src.slice(3) : isHK ? m.src.slice(3) : null;
-    if (fromRec) {
-      const full = await api('tmdb:full', m.id, m.type === 'movie' ? 'movie' : 'series');
-      meta = { ...m, poster: m.poster || full.meta.poster, backdrop: full.meta.backdrop || m.poster,
-        description: full.meta.overview, year: full.meta.year, genres: full.meta.genres, runtime: fmtMin(full.meta.runtime),
+    if (fromRec || isTMDB) {
+      const tid = isTMDB ? Number(m.tmdb || (m.src ? String(m.src).split(':')[1] : null) || String(m.id || '').split(':')[1]) : null;
+      const full = fromRec
+        ? await api('tmdb:full', m.id, m.type === 'movie' ? 'movie' : 'series')
+        : await api('meta:full', m.name, m.type === 'movie' ? 'movie' : 'series', m.year, null, tid);
+      meta = { ...m, src: isTMDB ? ('tmdb:' + (tid || full.id)) : m.src, poster: m.poster || full.meta.poster, backdrop: full.meta.backdrop || m.backdrop || m.poster,
+        description: full.meta.overview, year: full.meta.year || m.year, genres: full.meta.genres, runtime: fmtMin(full.meta.runtime),
         rating: full.meta.rating, release: full.meta.release };
       var recCast = full.cast, recStudios = full.studios, recTrailer = full.trailer, recShots = full.shots, recSlides = full.slides, recRecs = full.recs, recFacts = full.facts, recRating = full.meta.rating;
+      // Nuvio-row series: build the episode list from season 1 so streams resolve per episode.
+      if (isTMDB && meta.type !== 'movie') {
+        const sid = tid || full.id;
+        try {
+          const s1 = await api('meta:season', sid, 1);
+          eps = (s1 || []).map(e => ({ id: `tmdb:${sid}:1:${e.n}`, title: `S1E${e.n}${e.name ? ' · ' + e.name : ''}`, image: e.still || null }));
+        } catch {}
+        if (!eps.length) eps = [{ id: `tmdb:${sid}:1:1`, title: meta.name }];
+      }
     }
     else if (isCS) { const d = await api('cs:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
     else if (isHK) { const d = await api('hk:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
@@ -346,6 +400,9 @@ async function collectServers(meta, id, onOne) {
     for (const n of tickedCs()) add('cloudstream', api('cs:links', n, id));
   } else if (isHK) {
     for (const n of tickedHk()) add('hikari', api('hk:streams', n, meta.id, id));
+  } else if (meta.src && String(meta.src).startsWith('tmdb:')) {
+    // TMDB catalogue items (e.g. Nuvio rows): streams resolve through Nuvio scrapers by TMDB id.
+    add('nuvio', api('nuvio:streams', type, id));
   } else if (meta.src) {
     add('hikari', api('hikari:streams', meta.src, id));
   } else {
@@ -399,6 +456,18 @@ async function openServers(meta, eps, epIdx) {
 async function loadStreams(meta, id, title) {
   const eps = [{ id, title }];
   return openServers(meta, eps, 0);
+}
+
+// Provider settings editor (modal — prompt() does not exist in Electron).
+async function cfgModal(base, sid) {
+  const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
+  modal.innerHTML = '<div class="sheet" style="width:min(560px,92vw)"><div class="empty">Loading settings…</div></div>';
+  let current = {}; try { current = await api('nuvio:settings:get', base, sid) || {}; } catch (e) { modal.innerHTML = `<div class="sheet" style="width:min(560px,92vw)"><div class="empty">${esc(e.message)}</div></div>`; return; }
+  modal.innerHTML = `<div class="sheet" style="width:min(560px,92vw)"><h1 style="font-size:20px">Provider settings</h1><p class="mute">${esc(sid)} — JSON object</p>
+  <textarea class="in" id="cfgjson" rows="10" style="font-family:monospace;margin-top:10px">${esc(JSON.stringify(current, null, 2))}</textarea>
+  <div class="flex" style="margin-top:12px"><span class="sp"></span><button class="btn ghost sm" id="cfgcancel">Cancel</button><button class="btn sm" id="cfgsave">Save</button></div></div>`;
+  $('#cfgcancel').onclick = () => modal.hidden = true;
+  $('#cfgsave').onclick = guard(async () => { await api('nuvio:settings:set', base, sid, $('#cfgjson').value); modal.hidden = true; toast('Provider settings saved'); });
 }
 
 // ---------- player ----------
@@ -514,7 +583,8 @@ function playerDrawer(title, rows, onPick) {
   if (!dr) { dr = document.createElement('div'); dr.id = 'drawer'; $('#player').appendChild(dr); }
   if (!dr.hidden && dr.dataset.k === title) { dr.hidden = true; return; }
   dr.dataset.k = title; dr.hidden = false;
-  dr.innerHTML = `<h3>${esc(title)}</h3>`;
+  dr.innerHTML = `<div class="flex"><h3 class="sp">${esc(title)}</h3><button class="btn sm ghost" id="drclose">✕</button></div>`;
+  $('#drclose').onclick = () => dr.hidden = true;
   rows.forEach((label, i) => { const b = document.createElement('button'); b.textContent = String(label).slice(0, 110); b.onclick = () => { dr.hidden = true; onPick(i); }; dr.appendChild(b); });
 }
 function refreshPlayerDrawer() {
@@ -558,7 +628,14 @@ try { if (vid.textTracks && vid.textTracks.addEventListener) vid.textTracks.addE
 $('#seek').oninput = (e) => vid.currentTime = vid.duration * e.target.value / 1000;
 vid.ontimeupdate = () => { $('#seek').value = vid.duration ? vid.currentTime / vid.duration * 1000 : 0; $('#ptime').textContent = `${fmt(vid.currentTime)} / ${fmt(vid.duration)}`; };
 vid.onplay = vid.onpause = () => $('#pplay').textContent = vid.paused ? '⏵' : '⏸';
-vid.onclick = () => { const dr = $('#drawer'); if (dr && !dr.hidden) { dr.hidden = true; return; } $('#pplay').click(); }; vid.ondblclick = () => $('#pfs').click();
+// Clicking anywhere outside the Servers/Episodes box dismisses it — clicks land
+// on the player overlay, not the video element, so vid.onclick alone misses them.
+$('#player').addEventListener('click', (e) => {
+  const dr = $('#drawer'); if (!dr || dr.hidden) return;
+  if (dr.contains(e.target) || (e.target.closest && e.target.closest('#psrvs,#peps'))) return;
+  dr.hidden = true; window.__drJustClosed = true; setTimeout(() => window.__drJustClosed = false, 0);
+}, true);
+vid.onclick = () => { if (window.__drJustClosed) return; const dr = $('#drawer'); if (dr && !dr.hidden) { dr.hidden = true; return; } $('#pplay').click(); }; vid.ondblclick = () => $('#pfs').click();
 $('#player').onmousemove = () => { $('#pui').classList.remove('hide'); clearTimeout(hideT); hideT = setTimeout(() => { if (!vid.paused) { $('#pui').classList.add('hide'); const dr = $('#drawer'); if (dr) dr.hidden = true; } }, 2500); };
 document.addEventListener('keydown', (e) => {
   if ($('#player').hidden || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'range') return;
@@ -648,7 +725,7 @@ async function viewExt() {
       <div class="box">${r.scrapers.map(s => `<div class="item">${rowImg(s.icon || s.iconUrl || s.logo)}<span class="sp">${esc(s.name || s.id)} ${(s.supportedTypes || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</span>${s.hasSettings ? `<button class="btn ghost sm" data-nucfg="${esc(s.id)}" data-b="${esc(r.base)}">Configure</button>` : ''}<button class="btn sm ${s.installed ? 'ghost' : ''}" data-nu="${s.installed ? 'nuvio:uninstall' : 'nuvio:install'}" data-b="${esc(r.base)}" data-id="${esc(s.id)}">${s.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-nu]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api(b.dataset.nu, b.dataset.b, b.dataset.id); toast(b.dataset.nu === 'nuvio:install' ? 'Installed' : 'Uninstalled'); await refresh(); views.ext(); }));
-      body.querySelectorAll('[data-nucfg]').forEach(b => b.onclick = guard(async () => { const current = await api('nuvio:settings:get', b.dataset.b, b.dataset.nucfg); const value = prompt('Provider settings (JSON object)', JSON.stringify(current || {}, null, 2)); if (value == null) return; await api('nuvio:settings:set', b.dataset.b, b.dataset.nucfg, value); toast('Provider settings saved'); }));
+      body.querySelectorAll('[data-nucfg]').forEach(b => b.onclick = () => cfgModal(b.dataset.b, b.dataset.nucfg));
     }
   } else if (extTab === 'stremio') {
     body.innerHTML = `${addBox('x-st', 'Stremio addons', 'https://addon.example/manifest.json', 'Add', 'Any addon URL that serves manifest.json (stremio:// links work too).')}
