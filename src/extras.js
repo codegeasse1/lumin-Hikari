@@ -28,10 +28,14 @@ vid.addEventListener('timeupdate', () => {
 });
 
 views.home = async () => {
-  await origHome(); const cw = LS.get('lumen:cw', []), fav = LS.get('lumen:fav', []);
+  await origHome(); if (tab !== 'home') return;
+  const v = $('#view'); if (!v || !v.querySelector('.homebar')) return; // view was replaced — never inject home blocks elsewhere
+  const cw = LS.get('lumen:cw', []), fav = LS.get('lumen:fav', []);
   const sect = (t, items, prog) => items.length ? `<h2>${t}</h2><div class="row">${items.map(x => { const m = x.meta || x; return card(m).replace('</small>', (prog && x.ep ? esc(x.ep) : '') + '</small>').replace('</div><p>', `${prog ? `<div style="position:relative;top:-6px;height:4px;background:#fff3;border-radius:4px"><div style="width:${Math.round(x.pct * 100)}%;height:100%;background:var(--acc);border-radius:4px"></div></div>` : ''}</div><p>`); }).join('')}</div>` : '';
-  const pre = document.createElement('div'); pre.innerHTML = sect('Continue watching', cw, true) + sect('My list', fav, false);
-  const v = $('#view'); v.insertBefore(pre, v.children[1]); bindCards(pre);
+  const pre = document.createElement('div'); pre.id = 'cwblock'; pre.innerHTML = sect('Continue watching', cw, true) + sect('My list', fav, false);
+  if (!pre.innerHTML) return;
+  const feat = v.querySelector('.feat');
+  if (feat && feat.nextSibling) v.insertBefore(pre, feat.nextSibling); else v.insertBefore(pre, v.children[1]); bindCards(pre);
 };
 
 const origDetail = openDetail;

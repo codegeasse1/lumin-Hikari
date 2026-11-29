@@ -60,7 +60,7 @@ const _s = views.settings; views.settings = async () => { await _s(); const c = 
   $('#sv').onclick = guard(async () => { await setCfg({ mpvPath: $('#mp').value.trim(), anime4k: $('#a4').value, interp: $('#ip').checked, hideFiller: $('#hf').checked, discordId: $('#dc').value.trim() }); toast('Saved'); }); };
 
 // hero banner
-const _h = views.home; views.home = async () => { await _h(); if ($('.feat')) return; try { const a = S.addons[0], c = (a.manifest.catalogs || []).find(c => !(c.extra || []).some(e => e.isRequired)), j = await api('stremio:catalog', a.base, c.type, c.id), m = j.metas.find(x => x.background && x.description);
+const _h = views.home; views.home = async () => { await _h(); if (tab !== 'home') return; const vv = $('#view'); if (!vv || !vv.querySelector('.homebar')) return; if ($('.feat')) return; try { const a = S.addons[0], c = (a.manifest.catalogs || []).find(c => !(c.extra || []).some(e => e.isRequired)), j = await api('stremio:catalog', a.base, c.type, c.id), m = j.metas.find(x => x.background && x.description);
   if (m) { const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${m.background}')`; f.innerHTML = `<div><h1>${esc(m.name)}</h1><p>${esc(m.description)}</p><button class="btn">▶ Watch</button></div>`; f.querySelector('button').onclick = () => openDetail({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: a.base }); $('#view').insertBefore(f, $('#view').children[1]); } } catch {} };
 
 // Server-list playback also feeds resume / Discord (single-play wrappers miss it).

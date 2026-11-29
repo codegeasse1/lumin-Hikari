@@ -10,10 +10,31 @@ const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(),
   // Reconcile: files downloaded earlier count as installed even if the flag was lost.
   try { for (const r of store.cs3 || []) for (const p of r.plugins || []) { if (!p.installed && fs.existsSync(path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`))) p.installed = true; } } catch {}
   try { for (const r of store.hikari || []) for (const p of r.plugins || []) { if (!p.installed && fs.existsSync(path.join(dataDir(), 'hikari', String(p.name).replace(/[^\w.-]+/g, '_') + '.jar'))) p.installed = true; } } catch {}
+  try { tmdbBuiltInDead = !!store.settings.tmdbBuiltInDead; } catch {}
 };
 const save = () => fs.writeFileSync(storeFile(), JSON.stringify(store, null, 2));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 const TMDB_DEFAULT_KEY = '8265bd1679663a7ea12ac168da252d2c8';
+// ---- App log (Settings viewer + save-as-txt). Ring buffer, survives tab switches. ----
+const LOG_CAP = 600;
+const logBuf = [];
+const logLine = (level, msg) => {
+  const line = `[${new Date().toISOString()}] [${level}] ${msg}`;
+  logBuf.push(line); if (logBuf.length > LOG_CAP) logBuf.splice(0, logBuf.length - LOG_CAP);
+  try { (level === 'error' ? console.error : console.log)(line); } catch {}
+};
+const logInfo = (...a) => logLine('info', a.map(String).join(' '));
+const logErr = (...a) => logLine('error', a.map(String).join(' '));
+try {
+  const _log = console.log.bind(console), _warn = console.warn.bind(console), _err = console.error.bind(console);
+  console.log = (...a) => { logBuf.push(`[${new Date().toISOString()}] [log] ${a.map(String).join(' ')}`); if (logBuf.length > LOG_CAP) logBuf.shift(); _log(...a); };
+  console.warn = (...a) => { logBuf.push(`[${new Date().toISOString()}] [warn] ${a.map(String).join(' ')}`); if (logBuf.length > LOG_CAP) logBuf.shift(); _warn(...a); };
+  console.error = (...a) => { logBuf.push(`[${new Date().toISOString()}] [error] ${a.map(String).join(' ')}`); if (logBuf.length > LOG_CAP) logBuf.shift(); _err(...a); };
+} catch {}
+try { process.on('uncaughtException', (e) => logErr('uncaughtException:', (e && e.stack) || e)); } catch {}
+try { process.on('unhandledRejection', (e) => logErr('unhandledRejection:', (e && e.stack) || e)); } catch {}
+// Remembers a dead built-in TMDB key so we skip straight to the keyless fallback.
+let tmdbBuiltInDead = !!(store.settings && store.settings.tmdbBuiltInDead);
 const tmdbKey = () => store.settings.tmdbKey || TMDB_DEFAULT_KEY;
 const tmdbImg = (p, size) => p ? `https://image.tmdb.org/t/p/${size || 'w500'}${p}` : '';
 
@@ -54,11 +75,28 @@ function bundledHkLib() {
   return null;
 }
 
+// Resilient fetch: per-URL timeout, 3 attempts with backoff, and the REAL cause
+// (DNS/TLS/refused vs HTTP status) in the message so "fetch failed" is diagnosable.
 async function http(url, opts = {}) {
-  const r = await fetch(url, { ...opts, headers: { 'User-Agent': UA, ...(opts.headers || {}) }, signal: AbortSignal.timeout(20000) });
-  if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
-  return r;
+  const timeoutMs = opts.timeoutMs || 30000, tries = opts.tries || 3;
+  let last;
+  for (let a = 0; a < tries; a++) {
+    try {
+      const r = await fetch(url, { ...opts, timeoutMs: undefined, tries: undefined, headers: { 'User-Agent': UA, ...(opts.headers || {}) }, signal: opts.signal || AbortSignal.timeout(timeoutMs) });
+      if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
+      return r;
+    } catch (e) {
+      last = e;
+      const cause = e && e.cause ? ` (${e.cause.code || e.cause.message || e.cause})` : '';
+      logErr(`http attempt ${a + 1}/${tries} failed for ${url}: ${e.message}${cause}`);
+      if (a < tries - 1) await new Promise(r => setTimeout(r, 800 * (a + 1)));
+    }
+  }
+  const cause = last && last.cause ? ` — cause: ${last.cause.code || last.cause.message || last.cause}` : '';
+  throw new Error(`Download failed for ${url}: ${last ? last.message : 'unknown error'}${cause}. Check your connection / VPN / antivirus, or open the URL in a browser to test it.`);
 }
+// Big plugin files (.jar/.cs3) get a longer budget on slow connections.
+const httpFile = (url, opts = {}) => http(url, { timeoutMs: 120000, tries: 2, ...opts });
 const getJson = async (u, o) => (await http(u, o)).json();
 const getText = async (u, o) => (await http(u, o)).text();
 const normBase = (u) => u.trim().replace(/^stremio:\/\//, 'https://').replace(/\/manifest\.json.*$/, '').replace(/\/+$/, '');
@@ -297,8 +335,8 @@ const nuvio = {
   async tmdbFor(rawId, type) {
     if (/^tmdb:/i.test(rawId)) return rawId.slice(5).split(':')[0];
     if (/^\d+$/.test(rawId)) return rawId;
-    const key = store.settings?.tmdbKey;
-    if (!key) throw new Error('Add a TMDB v3 API key in Settings to convert IMDb IDs; tmdb:<id> IDs work without it');
+    const key = tmdbKey();
+    if (!key || tmdbBuiltInDead) throw new Error('IMDb ID needs a TMDB lookup: the built-in key is down, add your own TMDB v3 key in Settings (tmdb:<id> IDs work without it)');
     const j = await getJson(`https://api.themoviedb.org/3/find/${encodeURIComponent(rawId)}?external_source=imdb_id&api_key=${encodeURIComponent(key)}`);
     const rows = (type === 'movie' ? j.movie_results : j.tv_results) || [];
     if (!rows[0]) throw new Error(`TMDB could not resolve IMDb ID ${rawId}`);
@@ -347,7 +385,7 @@ const cs3 = {
       p.installed = false; save(); return store.cs3;
     }
     const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, Buffer.from(await (await http(p.url)).arrayBuffer())); p.installed = true; save(); return store.cs3;
+    fs.writeFileSync(file, Buffer.from(await (await httpFile(p.url)).arrayBuffer())); p.installed = true; save(); return store.cs3;
   }
 };
 
@@ -362,7 +400,9 @@ function setupHeaders() {
 
 const handlers = {
   'store:get': () => store,
-  'settings:set': (s) => { store.settings = { ...store.settings, ...s }; save(); return store.settings; },
+  'settings:set': (s) => { const had = store.settings.tmdbKey; store.settings = { ...store.settings, ...s };
+    if ('tmdbKey' in s && s.tmdbKey !== had) { tmdbBuiltInDead = false; try { delete store.settings.tmdbBuiltInDead; } catch {} logInfo('TMDB key changed — TMDB will be retried.'); }
+    save(); return store.settings; },
   'remove': (kind, key) => { const k = { addon: ['addons', 'base'], scraper: ['scrapers', 'name'], nuvio: ['nuvio', 'base'], cs3: ['cs3', 'url'], hikari: ['hikari', 'url'] }[kind]; if (!k) throw new Error('Unknown item type: ' + kind); store[k[0]] = (store[k[0]] || []).filter(x => x[k[1]] !== key); save(); return store; },
   'stremio:add': stremio.add, 'stremio:catalog': stremio.catalog, 'stremio:meta': stremio.meta, 'stremio:streams': stremio.streams,
   'hikari:add': hikari.add, 'hikari:search': hikari.search, 'hikari:episodes': hikari.episodes, 'hikari:streams': hikari.streams,
@@ -421,12 +461,128 @@ Object.assign(handlers, {
       recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
     };
   },
+  // Unified detail enrichment: TMDB when a working key exists (user key first,
+  // built-in second), otherwise a keyless fallback (IMDb suggest -> Cinemeta)
+  // so EVERY title from EVERY extension still gets cast/trailer/backdrops.
+  'meta:full': async (name, type, year, imdbId) => {
+    const kind = type === 'movie' ? 'movie' : 'tv';
+    const userKey = (store.settings && store.settings.tmdbKey || '').trim();
+    const keys = userKey ? [userKey] : (tmdbBuiltInDead ? [] : [TMDB_DEFAULT_KEY]);
+    for (const key of keys) {
+      try {
+        const q = encodeURIComponent(name || '');
+        let id = null;
+        if (imdbId && /^tt\d+$/i.test(imdbId)) {
+          try { const f = await getJson(`https://api.themoviedb.org/3/find/${imdbId}?external_source=imdb_id&api_key=${encodeURIComponent(key)}`);
+            const rows = kind === 'movie' ? f.movie_results : f.tv_results; if (rows && rows[0]) id = rows[0].id; } catch {}
+        }
+        if (!id) {
+          let r = null;
+          for (const y of (year ? [String(year), ''] : [''])) {
+            try { const j = await getJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(key)}&query=${q}${y ? `&year=${encodeURIComponent(y)}` : ''}`);
+              if ((j.results || []).length) { r = j.results[0]; break; } } catch (e) { if (/401|Invalid API key/i.test(e.message)) throw e; }
+          }
+          if (!r) { if (!year) throw new Error('TMDB: no match'); else continue; }
+          id = r.id;
+        }
+        const base = `https://api.themoviedb.org/3/${kind}/${id}?api_key=${encodeURIComponent(key)}`;
+        const [d, c, v, im, rc] = await Promise.all([
+          getJson(base),
+          getJson(`${base}/credits?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
+          getJson(`${base}/videos?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
+          getJson(`${base}/images?api_key=${encodeURIComponent(key)}&include_image_language=en,null`).catch(() => ({})),
+          getJson(`${base}/recommendations?api_key=${encodeURIComponent(key)}`).catch(() => ({})),
+        ]);
+        const trailer = ((v.results || []).find(x => x.type === 'Trailer' && x.site === 'YouTube') || (v.results || []).find(x => x.site === 'YouTube'));
+        const runtime = type === 'movie' ? (d.runtime || null) : ((d.episode_run_time || [])[0] || null);
+        return {
+          src: 'tmdb', id,
+          meta: { title: d.title || d.name, poster: tmdbImg(d.poster_path), backdrop: tmdbImg(d.backdrop_path, 'w1280'), rating: d.vote_average,
+            year: (d.release_date || d.first_air_date || '').slice(0, 4), overview: d.overview, genres: (d.genres || []).map(g => g.name), runtime, release: d.release_date || d.first_air_date || '' },
+          facts: { status: d.status || '', release: d.release_date || d.first_air_date || '', runtime,
+            director: ((c.crew || []).find(x => x.job === 'Director') || {}).name || '',
+            seasons: d.number_of_seasons || null, episodes: d.number_of_episodes || null,
+            budget: d.budget || 0, revenue: d.revenue || 0,
+            countries: ((d.production_countries || []).map(x => x.name) || []).slice(0, 4), tagline: d.tagline || '' },
+          cast: ((c.cast || []).slice(0, 18)).map(p => ({ name: p.name, character: p.character, photo: tmdbImg(p.profile_path, 'w185') })),
+          studios: ((d.production_companies || []).slice(0, 6)).map(s => ({ name: s.name, logo: tmdbImg(s.logo_path, 'w185') })),
+          trailer: trailer ? { key: trailer.key, name: trailer.name, url: 'https://www.youtube.com/watch?v=' + trailer.key } : null,
+          slides: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w1280')),
+          shots: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w780')),
+          recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
+        };
+      } catch (e) {
+        if (/401|Invalid API key/i.test(e.message || '')) {
+          logErr('TMDB key rejected (401) — falling back to keyless metadata. Put your own TMDB v3 key in Settings to use TMDB directly.');
+          if (key === TMDB_DEFAULT_KEY) { tmdbBuiltInDead = true; try { store.settings.tmdbBuiltInDead = true; save(); } catch {} }
+          else throw new Error('Your TMDB key was rejected (401). Check it in Settings.');
+        } else logErr('meta:full TMDB path failed:', e.message);
+      }
+    }
+    // ---- Keyless fallback: IMDb suggest (no key) -> Cinemeta (no key, TMDB-sourced) ----
+    logInfo(`meta:full keyless fallback for "${name}" (${type}${year ? ' ' + year : ''})`);
+    try {
+      const q = String(name || '').trim().toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, '_');
+      if (!q) throw new Error('empty title');
+      const sg = await getJson(`https://v2.sg.media-imdb.com/suggestion/${encodeURIComponent(q[0] || 'a')}/${encodeURIComponent(q)}.json`);
+      const cands = (sg.d || []).filter(x => x && x.id && /^tt\d+$/.test(x.id));
+      const pick = cands.find(x => /movie|feature/i.test(x.q || '') && type === 'movie') || cands.find(x => /tv|series/i.test(x.q || '') && type !== 'movie') || cands[0];
+      if (!pick) throw new Error('IMDb suggest: no match');
+      const cm = await getJson(`https://v3-cinemeta.strem.io/meta/${type === 'movie' ? 'movie' : 'series'}/${pick.id}.json`);
+      const md = cm.meta || {}; if (!md.id) throw new Error('Cinemeta: no meta');
+      const vids = Array.isArray(md.videos) ? md.videos : [];
+      return {
+        src: 'cinemeta', id: md.id, imdbId: pick.id,
+        meta: { title: md.name, poster: md.poster, backdrop: md.background || md.poster, rating: md.imdbRating ? Number(md.imdbRating) : null,
+          year: String(md.year || md.releaseInfo || '').slice(0, 4), overview: md.description, genres: md.genres || [], runtime: parseInt(md.runtime) || null, release: md.releaseInfo || '' },
+        facts: { status: '', release: md.releaseInfo || '', runtime: parseInt(md.runtime) || null, director: (md.director || []).join(', '),
+          seasons: null, episodes: type === 'movie' ? null : (vids.length || null), budget: 0, revenue: 0,
+          countries: md.country ? [md.country] : [], tagline: md.slogan || '' },
+        cast: (md.cast || []).slice(0, 18).map(n => ({ name: n, character: '', photo: '' })),
+        studios: [], trailer: (md.trailers && md.trailers[0]) ? { key: '', name: 'Trailer', url: `https://www.youtube.com/watch?v=${md.trailers[0].source}` } : null,
+        slides: [md.background, md.poster].filter(Boolean), shots: [md.background || md.poster].filter(Boolean),
+        recs: [], seasonStills: vids.slice(0, 80).map(v => ({ n: v.episode || v.number, season: v.season, name: v.title || v.name, still: v.thumbnail || '', overview: v.overview || '' })),
+      };
+    } catch (e2) { logErr('meta:full keyless fallback failed:', e2.message); throw new Error(`No metadata found for "${name}" (${e2.message})`); }
+  },
+  // Episode stills for a TV season: TMDB when possible, else Cinemeta thumbnails.
+  'meta:season': async (tmdbId, season, type, imdbId, name) => {
+    const userKey = (store.settings && store.settings.tmdbKey || '').trim();
+    const keys = userKey ? [userKey] : (tmdbBuiltInDead ? [] : [TMDB_DEFAULT_KEY]);
+    for (const key of keys) {
+      try {
+        const j = await getJson(`https://api.themoviedb.org/3/tv/${tmdbId}/season/${season || 1}?api_key=${encodeURIComponent(key)}`);
+        return (j.episodes || []).map(e => ({ n: e.episode_number, name: e.name, still: tmdbImg(e.still_path, 'w300'), overview: e.overview }));
+      } catch (e) { if (/401|Invalid API key/i.test(e.message || '')) { tmdbBuiltInDead = true; try { store.settings.tmdbBuiltInDead = true; save(); } catch {} } }
+    }
+    try {
+      const cm = await getJson(`https://v3-cinemeta.strem.io/meta/series/${imdbId}.json`);
+      const vids = ((cm.meta || {}).videos || []).filter(v => !season || Number(v.season) === Number(season));
+      return vids.map(v => ({ n: v.episode, name: v.title || v.name, still: v.thumbnail || '', overview: v.overview || '' }));
+    } catch { return []; }
+  },
+});
+
+Object.assign(handlers, {
+  'log:get': () => logBuf.join('\n') || '(log is empty)',
+  'log:clear': () => { logBuf.length = 0; return true; },
+  // Where everything lives: helps diagnose AV-quarantined java, missing engines, etc.
+  'diag:paths': () => {
+    const out = {};
+    try { out.java = bundledJava(); out.javaExists = !!out.java && fs.existsSync(out.java); } catch (e) { out.javaErr = e.message; }
+    try { out.csArgs = bundledCsEngineArg(); } catch (e) { out.csErr = e.message; }
+    try { out.hkLib = bundledHkLib(); out.hkExists = !!out.hkLib && fs.existsSync(out.hkLib); } catch (e) { out.hkErr = e.message; }
+    try { out.dataDir = dataDir(); out.cs3dir = fs.existsSync(path.join(dataDir(), 'cs3')); out.hkdir = fs.existsSync(path.join(dataDir(), 'hikari')); } catch {}
+    out.platform = process.platform; out.tmdbBuiltInDead = tmdbBuiltInDead;
+    return out;
+  },
 });
 
 app.whenReady().then(async () => {
   load();
   if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} }
-  for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, async (_, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (e) { return { ok: false, error: e.message }; } });
+  for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, async (_, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (e) { if (!/no match|not found|No .* found|no streams/i.test(e.message || '')) logErr(`[${ch}]`, e.message); return { ok: false, error: e.message }; } });
+  logInfo('Lumen started. Built-in TMDB key status:', tmdbBuiltInDead ? 'known-dead, keyless fallback active' : 'assumed ok');
   setupHeaders();
   const win = new BrowserWindow({ width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#07080b', titleBarStyle: 'hidden', titleBarOverlay: { color: '#07080b', symbolColor: '#e8eaf0', height: 40 }, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
   win.setMenuBarVisibility(false); win.loadFile(path.join(__dirname, 'index.html'));
@@ -501,15 +657,16 @@ async function csStart() {
   if (!args) {
     // Engine ships separately from the first launch: Stremio/Hikari/Nuvio already work.
     // This error is shown in Extensions with a one-click setup hint, never a JDK prompt.
-    throw new Error('CloudStream engine is preparing (first launch downloads it automatically). Stremio, Hikari and Nuvio already work.');
+    logErr('CloudStream engine args file not found (bundled cs-engine missing?). Stremio, Hikari and Nuvio already work.');
+    throw new Error('CloudStream engine files are missing from this install — reinstall Lumen. Stremio, Hikari and Nuvio already work.');
   }
   csErr = ''; csBuf = '';
   const p = spawn(javaBin(), ['@' + args], { cwd: cwd || path.dirname(args), stdio: ['pipe', 'pipe', 'pipe'] }); csProc = p;
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { csBuf += d; let i; while ((i = csBuf.indexOf('\n')) >= 0) { const line = csBuf.slice(0, i); csBuf = csBuf.slice(i + 1);
     try { const m = JSON.parse(line), w = csPend.get(m.id); if (w) { clearTimeout(w.t); csPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } catch {} } });
-  p.stderr.on('data', (d) => { csErr = (csErr + d).slice(-4000); });
-  p.on('error', (e) => { csErr = e.message; });
+  p.stderr.on('data', (d) => { const s = String(d); csErr = (csErr + s).slice(-4000); for (const ln of s.split('\n').filter(Boolean).slice(-5)) logErr('[cs-engine]', ln.slice(0, 300)); });
+  p.on('error', (e) => { csErr = e.message; logErr('[cs-engine] spawn failed:', e.message, '— java was:', javaBin()); });
   p.on('exit', () => { csProc = null; csProviders = []; for (const w of csPend.values()) { clearTimeout(w.t); w.reject(new Error('CloudStream engine stopped. ' + csErr.split('\n').filter(Boolean).slice(-2).join(' '))); } csPend.clear(); });
   try { await csCall('ping', {}, 90000); } catch (e) { try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
@@ -538,13 +695,18 @@ const _csi = handlers['cs3:install'];
 handlers['cs3:install'] = async (repoUrl, name) => {
   const r = await _csi(repoUrl, name);
   const p = store.cs3.find(x => x.url === repoUrl).plugins.find(x => x.name === name);
-  if (csProc && p && p.installed) {
-    try { csProviders = await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000); } catch (e) { throw new Error('Installed, but the engine could not load it: ' + e.message); }
+  if (p && p.installed) {
+    try {
+      await csStart();
+      csProviders = await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000);
+      csProviders = await csCall('providers').catch(() => csProviders);
+      logInfo(`CloudStream provider live: ${p.name} (${csProviders.length} total)`);
+    } catch (e) { logErr('cs3 install/load:', e.message); throw new Error('Installed, but the engine could not load it yet: ' + e.message); }
   }
   return r;
 };
 handlers['store:get'] = () => ({ ...store, csProviders, hkProviders, hikari: store.hikari || [] });
-app.whenReady().then(() => { if (store.settings.csAuto !== false && (bundledCsEngineArg() || store.settings.csRepo)) csStart().catch(() => {}); });
+app.whenReady().then(() => { if (store.settings.csAuto !== false && (bundledCsEngineArg() || store.settings.csRepo)) { logInfo('Auto-starting CloudStream engine…'); csStart().then(() => logInfo(`CloudStream engine live (${csProviders.length} providers)`)).catch((e) => logErr('CloudStream auto-start failed:', e.message)); } });
 app.on('before-quit', () => { try { csProc && csProc.kill(); } catch {} });
 
 // ---- Hikari extension host (.jar extensions via the standalone hikari-runner) ----
@@ -587,15 +749,15 @@ async function hkStart() {
   const lib = (st.hikariLib && fs.existsSync(st.hikariLib) && st.hikariLib)
     || bundledHkLib()
     || (path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')).replace('app.asar', 'app.asar.unpacked');
-  if (!fs.existsSync(lib)) throw new Error('Streaming engine is preparing — please reopen the app in a minute.');
+  if (!fs.existsSync(lib)) { logErr('Hikari runner lib missing at', lib, '(bundled hikari-runner missing?)'); throw new Error('Hikari engine files are missing from this install — reinstall Lumen.'); }
   hkErr = ''; hkBuf = ''; hkErrors = [];
   const p = spawn(javaBin(), ['-Xmx768m', '-cp', path.join(lib, '*'), 'com.hikari.runner.HikariRunnerMain'], { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { hkBuf += d; let i; while ((i = hkBuf.indexOf('\n')) >= 0) { const line = hkBuf.slice(0, i); hkBuf = hkBuf.slice(i + 1); let m; try { m = JSON.parse(line); } catch { continue; }
     if (m.cb === 'webview') { const reply = (results) => { try { p.stdin.write(JSON.stringify({ op: 'cbresult', cid: m.cid, results }) + '\n'); } catch {} }; wvCapture(m).then(reply).catch(() => reply([])); continue; }
     const w = hkPend.get(m.id); if (w) { clearTimeout(w.t); hkPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } });
-  p.stderr.on('data', (d) => { hkErr = (hkErr + d).slice(-4000); });
-  p.on('error', (e) => { hkErr = e.message; });
+  p.stderr.on('data', (d) => { const s = String(d); hkErr = (hkErr + s).slice(-4000); for (const ln of s.split('\n').filter(Boolean).slice(-5)) logErr('[hk-engine]', ln.slice(0, 300)); });
+  p.on('error', (e) => { hkErr = e.message; logErr('[hk-engine] spawn failed:', e.message, '— java was:', javaBin()); });
   p.on('exit', () => { hkProc = null; hkProviders = []; for (const w of hkPend.values()) { clearTimeout(w.t); w.reject(new Error('Hikari engine stopped. ' + hkErr.split('\n').filter(Boolean).slice(-2).join(' '))); } hkPend.clear(); });
   try { await hkCall('ping', {}, 60000); } catch (e) { try { p.kill(); } catch {} throw new Error('Hikari engine failed to start: ' + (hkErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   for (const f of fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar'))) { try { await hkLoadJar(path.join(hkJarDir(), f)); } catch (e) { hkErrors.push(f + ': ' + e.message); } }
@@ -613,9 +775,19 @@ handlers['hk:add'] = async (url) => {
   store.hikari = store.hikari.filter(r => r.url !== u).concat({ url: u, name: repo.name || u, icon: repo.iconUrl || repo.icon || repo.logo || null, plugins }); save(); return store.hikari;
 };
 handlers['hk:install'] = async (repoUrl, name) => {
-  const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name);
-  fs.writeFileSync(hkJarFile(name), Buffer.from(await (await http(p.url)).arrayBuffer())); p.installed = true; save();
-  if (hkProc) { const r = await hkLoadJar(hkJarFile(name)); if (!r.loaded) throw new Error('Installed, but no provider could load: ' + (r.errors || []).join('; ').slice(0, 300)); }
+  const repo = (store.hikari || []).find(r => r.url === repoUrl);
+  const p = repo && repo.plugins.find(x => x.name === name);
+  if (!p) throw new Error('Extension not found in this repo — re-add the repo and try again');
+  if (!p.url) throw new Error(`Extension "${name}" has no download URL in this repo`);
+  logInfo(`Downloading Hikari extension "${name}" from ${p.url}`);
+  fs.writeFileSync(hkJarFile(name), Buffer.from(await (await httpFile(p.url)).arrayBuffer())); p.installed = true; save();
+  logInfo(`Downloaded "${name}", starting engine to load it…`);
+  try {
+    await hkStart();
+    const r = await hkLoadJar(hkJarFile(name));
+    if (!r.loaded) throw new Error('Installed, but no provider could load: ' + (r.errors || []).join('; ').slice(0, 300));
+    logInfo(`Hikari provider live: ${name} (${hkProviders.length} total)`);
+  } catch (e) { logErr('hk install/load:', e.message); throw new Error('Installed, but the engine could not load it yet: ' + e.message); }
   return store.hikari;
 };
 handlers['hk:uninstall'] = async (repoUrl, name) => { try { fs.unlinkSync(hkJarFile(name)); } catch {} const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name); p.installed = false; save(); return store.hikari; };
@@ -639,5 +811,5 @@ handlers['hk:streams'] = async (provider, mediaId, eid) => {
     if (s.ytId) o.externalUrl = 'https://www.youtube.com/watch?v=' + s.ytId; else if (s.isTorrent || s.infoHash) { o.infoHash = s.infoHash; o.fileIdx = s.fileIdx; o.sources = (s.trackers || []).map(t => 'tracker:' + t); }
     else if (s.externalUrl) o.externalUrl = s.url; else o.url = s.url; return o; });
 };
-app.whenReady().then(() => { if (store.settings.hkAuto !== false) hkStart().catch(() => {}); });
+app.whenReady().then(() => { if (store.settings.hkAuto !== false) { logInfo('Auto-starting Hikari engine…'); hkStart().then(() => logInfo(`Hikari engine live (${hkProviders.length} providers)`)).catch((e) => logErr('Hikari auto-start failed:', e.message)); } });
 app.on('before-quit', () => { try { hkProc && hkProc.kill(); } catch {} });

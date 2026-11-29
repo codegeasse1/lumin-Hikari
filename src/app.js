@@ -68,6 +68,10 @@ function orderedFeed() {
 
 async function viewHome() {
   const v = $('#view');
+  // Pull fresh live-engine state every time (engines finish starting in the
+  // background, so "engine starting…" must clear on its own).
+  try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; } catch {}
+  try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; } catch {}
   const provs = installedProviders();
   const sel = selProv();
   const selName = sel === 'all' ? 'All' : ((provs.find(p => PKEY(p.kind, p.id) === sel) || {}).name || 'All');
@@ -168,7 +172,7 @@ async function openProvDialog() {
     <div class="flex" style="margin:12px 0"><span class="sp mute">Enable Multi-Provider Feed</span><label class="switch"><input type="checkbox" id="multit" ${multi ? 'checked' : ''}><span class="tr"></span></label></div>
     <div class="ptabs">${types.map(([k, l]) => `<button data-t="${k}" class="${typeF === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     ${multi ? `<div class="flex"><div class="sp"><b>Active Providers Feed</b></div><div><b>Available Plugins</b></div></div><div id="feedcols"></div>`
-    : `<div class="${''}"><button class="provcard ${sel === 'all' ? 'sel' : ''}" data-sel="all"><span class="av">✦</span><span class="sp"><b>All</b><br><small>Everything installed</small></span></button>
+    : `<div class="provgrid"><button class="provcard ${sel === 'all' ? 'sel' : ''}" data-sel="all"><span class="av">✦</span><span class="sp"><b>All</b><br><small>Everything installed</small></span></button>
       ${list.map(p => `<button class="provcard ${p.live === false ? 'off' : ''} ${sel === PKEY(p.kind, p.id) ? 'sel' : ''}" data-sel="${esc(PKEY(p.kind, p.id))}"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><span class="sp"><b>${esc(p.name)}</b><br><small>${sub(p)}</small></span></button>`).join('') || '<div class="empty">No extensions installed yet — add one in Extensions.</div>'}</div>`}
     <div class="flex" style="margin-top:14px"><span class="sp"></span><button class="btn" id="provsave">Save &amp; Close</button></div>`;
     $('.ptabs').querySelectorAll('button').forEach(b => b.onclick = () => { typeF = typeF === b.dataset.t ? '' : b.dataset.t; render(); });
@@ -234,28 +238,34 @@ async function openDetail(m) {
     else if (m.src) eps = await api('hikari:episodes', m.src, m.id);
     else { const j = await api('stremio:meta', m.base, m.type, m.id); meta = { ...m, ...j.meta }; eps = (meta.videos || []).filter(v => v.season !== 0).map(v => ({ id: v.id, title: `S${v.season}E${v.episode}${v.title || v.name ? ' · ' + (v.title || v.name) : ''}` })); }
     // TMDB enrichment (built-in key, no user key needed): credits, trailer, backdrops, recommendations, facts.
-    let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null;
+    let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null, fullSrc = '', curSn = 1;
     if (typeof recCast !== 'undefined') { cast = recCast; studios = recStudios; trailer = recTrailer; shots = recShots; slides = recSlides; recs = recRecs; facts = recFacts; tinfo = { id: m.id, rating: recRating }; }
     else {
-      try { tinfo = await api('tmdb:find', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year); } catch {}
-      if (tinfo) {
-        if (!meta.poster || !meta.backdrop) meta = { ...meta, poster: meta.poster || tinfo.poster, backdrop: meta.backdrop || tinfo.backdrop };
+      // One unified call: TMDB when a working key exists, otherwise IMDb-suggest -> Cinemeta,
+      // so every movie/series from every extension gets cast, trailer, backdrops, facts.
+      try {
+        const imdb = meta.imdbId || meta.imdb_id || (/^tt\d+$/i.test(m.id || '') ? m.id : null) || (/^tt\d+$/i.test(meta.id || '') ? meta.id : null);
+        const full = await api('meta:full', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year, imdb);
+        fullSrc = full.src; tinfo = { id: full.id, rating: full.meta.rating, imdbId: full.imdbId };
+        if (!meta.poster || !meta.backdrop) meta = { ...meta, poster: meta.poster || full.meta.poster, backdrop: meta.backdrop || full.meta.backdrop };
+        cast = full.cast; studios = full.studios; trailer = full.trailer; shots = full.shots; slides = full.slides; recs = full.recs; facts = full.facts;
+        if (full.meta.rating) tinfo.rating = full.meta.rating;
+        if (!meta.description && full.meta.overview) meta = { ...meta, description: full.meta.overview };
+        if (!meta.runtime && full.meta.runtime) meta = { ...meta, runtime: fmtMin(full.meta.runtime) };
+        if (meta.type !== 'movie' && full.seasonStills) for (const s of full.seasonStills) { if (s.still) stills['s' + (s.season || '?') + 'e' + s.n] = s; }
+      } catch {}
+      if (meta.type !== 'movie' && eps.length) {
+        let sn = 1; const first = eps[0].id || '';
+        const hm = String(first).match(/^(\d+):\d+:/); if (hm) sn = +hm[1];
+        else { const sm = String(eps[0].title || '').match(/S(\d+)/i); if (sm) sn = +sm[1]; }
+        curSn = sn;
         try {
-          const full = await api('tmdb:full', tinfo.id, meta.type === 'movie' ? 'movie' : 'series');
-          cast = full.cast; studios = full.studios; trailer = full.trailer; shots = full.shots; slides = full.slides; recs = full.recs; facts = full.facts;
-          if (full.meta.rating) tinfo.rating = full.meta.rating;
-          if (!meta.description && full.meta.overview) meta = { ...meta, description: full.meta.overview };
-          if (!meta.runtime && full.meta.runtime) meta = { ...meta, runtime: fmtMin(full.meta.runtime) };
-        } catch { try { const c = await api('tmdb:credits', tinfo.id, meta.type === 'movie' ? 'movie' : 'series'); cast = c.cast || []; studios = c.studios || []; } catch {} }
-        if (meta.type !== 'movie' && eps.length) {
-          let sn = 1; const first = eps[0].id || '';
-          const hm = String(first).match(/^(\d+):\d+:/); if (hm) sn = +hm[1];
-          else { const sm = String(eps[0].title || '').match(/S(\d+)/i); if (sm) sn = +sm[1]; }
-          try { for (const e of await api('tmdb:season', tinfo.id, sn)) stills[e.n] = e; } catch {}
-        }
+          if (tinfo && fullSrc === 'tmdb') { for (const e of await api('meta:season', tinfo.id, sn)) stills[e.n] = e; }
+          else if (tinfo && tinfo.imdbId) { for (const e of await api('meta:season', null, sn, null, tinfo.imdbId)) stills[e.n] = e; }
+        } catch {}
       }
     }
-    const stillFor = (e, i) => e.image || (stills[i + 1] && stills[i + 1].still) || meta.backdrop || meta.poster || '';
+    const stillFor = (e, i) => e.image || (stills[i + 1] && stills[i + 1].still) || (stills['s' + curSn + 'e' + (i + 1)] && stills['s' + curSn + 'e' + (i + 1)].still) || meta.backdrop || meta.poster || '';
     const isSeries = meta.type !== 'movie' && eps.length > 1;
     meta.__mid = m.id;
     const page = $('.dpage');
@@ -547,8 +557,9 @@ vid.addEventListener('loadedmetadata', refreshSubSelect);
 try { if (vid.textTracks && vid.textTracks.addEventListener) vid.textTracks.addEventListener('addtrack', () => setTimeout(refreshSubSelect, 300)); } catch {}
 $('#seek').oninput = (e) => vid.currentTime = vid.duration * e.target.value / 1000;
 vid.ontimeupdate = () => { $('#seek').value = vid.duration ? vid.currentTime / vid.duration * 1000 : 0; $('#ptime').textContent = `${fmt(vid.currentTime)} / ${fmt(vid.duration)}`; };
-vid.onplay = vid.onpause = () => $('#pplay').textContent = vid.paused ? '⏵' : '⏸'; vid.onclick = () => $('#pplay').click(); vid.ondblclick = () => $('#pfs').click();
-$('#player').onmousemove = () => { $('#pui').classList.remove('hide'); clearTimeout(hideT); hideT = setTimeout(() => !vid.paused && $('#pui').classList.add('hide'), 2500); };
+vid.onplay = vid.onpause = () => $('#pplay').textContent = vid.paused ? '⏵' : '⏸';
+vid.onclick = () => { const dr = $('#drawer'); if (dr && !dr.hidden) { dr.hidden = true; return; } $('#pplay').click(); }; vid.ondblclick = () => $('#pfs').click();
+$('#player').onmousemove = () => { $('#pui').classList.remove('hide'); clearTimeout(hideT); hideT = setTimeout(() => { if (!vid.paused) { $('#pui').classList.add('hide'); const dr = $('#drawer'); if (dr) dr.hidden = true; } }, 2500); };
 document.addEventListener('keydown', (e) => {
   if ($('#player').hidden || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'range') return;
   const k = e.key.toLowerCase(), seek = (d) => vid.currentTime = Math.max(0, vid.currentTime + d);
@@ -570,6 +581,20 @@ async function viewExt() {
   v.innerHTML = `<h1>Extensions</h1><div class="tabs">${tabs.map(([k, l]) => `<button data-tab="${k}" class="${extTab === k ? 'on' : ''}">${l}</button>`).join('')}</div><div id="extbody"></div>`;
   v.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { extTab = b.dataset.tab; extOpen = null; views.ext(); });
   const body = $('#extbody');
+  // Engine status line (was removed before — it is the only way to see WHY
+  // an engine never loads providers). Shows running state, count, last error.
+  const engBox = async (kind) => {
+    let st = null; try { st = await api(kind === 'cs' ? 'cs:status' : 'hk:status'); } catch (e) { st = { err: e.message }; }
+    const running = !!(st && st.running), n = (st && st.providers ? st.providers.length : 0);
+    const err = st && (st.err || ((st.errors || []).join('; ')));
+    return `<div class="box engbox"><b>${kind === 'cs' ? 'CloudStream' : 'Hikari'} engine</b> <span class="tag ${running ? '' : 'warn'}">${running ? `running · ${n} provider${n === 1 ? '' : 's'}` : 'not running'}</span>`
+    + (err ? `<p class="mute elog">Last error: ${esc(String(err).slice(0, 500))}</p>` : `<p class="mute">No errors reported. Full log lives in Settings → App log.</p>`)
+    + `<div class="flex" style="margin-top:8px"><button class="btn sm" data-eng="${kind}:start">Start engine</button><button class="btn ghost sm" data-eng="${kind}:stop">Stop</button></div></div>`;
+  };
+  const showEng = (kind) => { engBox(kind).then(h => { if (tab === 'ext' && $('#extbody') === body) { body.insertAdjacentHTML('afterbegin', h); bindEng(); } }).catch(() => {}); };
+  const bindEng = () => { body.querySelectorAll('[data-eng]').forEach(b => b.onclick = guard(async () => { const [k, op] = b.dataset.eng.split(':'); b.textContent = '…';
+    if (op === 'start') { await api(k === 'cs' ? 'cs:start' : 'hk:start'); toast('Engine started'); } else { await api(k === 'cs' ? 'cs:stop' : 'hk:stop'); toast('Engine stopped'); }
+    await refresh(); views.ext(); })); };
   const bindAdds = () => {
     const adds = { 'x-st': 'stremio:add', 'x-nu': 'nuvio:add', 'x-hi': 'hk:add', 'x-cs': 'cs3:add' };
     body.querySelectorAll('[data-add]').forEach(b => b.onclick = guard(async () => { const val = $('#' + b.dataset.add).value.trim(); if (!val) return; b.textContent = '…'; await api(adds[b.dataset.add], val); toast('Added'); views.ext(); }));
@@ -578,6 +603,7 @@ async function viewExt() {
     if (!extOpen) {
       body.innerHTML = `${addBox('x-hi', 'Hikari repo', 'https://github.com/owner/repo  or  …/repo-desktop.json', 'Add repo', 'Official .jar extensions for Hikari Desktop.')}
       <div class="repogrid">${(S.hikari || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'HIKARI', r.url, r.icon)).join('') || '<div class="empty">No repos yet.</div>'}</div>`;
+      showEng('hk');
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'hikari', b.dataset.rmrepo); views.ext(); }));
@@ -586,6 +612,7 @@ async function viewExt() {
       if (!r) { extOpen = null; return views.ext(); }
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
       <div class="extgrid">${r.plugins.map(p => `<div class="extcard">${extAv(p)}<div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc((p.tvTypes || []).join(' · '))}</div></div><button class="btn sm ${p.installed ? 'ghost' : ''}" data-hi="${p.installed ? 'hk:uninstall' : 'hk:install'}" data-r="${esc(r.url)}" data-n="${esc(p.name)}">${p.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
+      showEng('hk');
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-hi]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; try { await api(b.dataset.hi, b.dataset.r, b.dataset.n); } finally { await refresh(); views.ext(); } }));
     }
@@ -593,6 +620,7 @@ async function viewExt() {
     if (!extOpen) {
       body.innerHTML = `${addBox('x-cs', 'CloudStream repo', 'https://raw.githubusercontent.com/…/repo.json', 'Add repo', 'Paste a repo link, open it, then click Install. No downloads, no setup — the engine is built in.')}
       <div class="repogrid">${(S.cs3 || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'CLOUDSTREAM', r.url, r.icon)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
+      showEng('cs');
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'cs3', b.dataset.rmrepo); views.ext(); }));
@@ -602,6 +630,7 @@ async function viewExt() {
       const inst = (S.csProviders || []).map(p => p.name);
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
       <div class="extgrid">${r.plugins.map(p => { const on = p.installed || inst.includes(p.name); return `<div class="extcard">${extAv(p)}<div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc(p.description || '')}</div></div><button class="btn sm ${on ? 'ghost' : ''}" data-cs="${esc(r.url)}" data-n="${esc(p.name)}">${on ? 'Uninstall' : 'Install'}</button></div>`; }).join('')}</div>`;
+      showEng('cs');
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-cs]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api('cs3:install', b.dataset.cs, b.dataset.n); toast('Installed'); await refresh(); views.ext(); }));
     }
@@ -636,8 +665,20 @@ async function viewExt() {
 
 async function viewSettings() {
   await refresh(); $('#view').innerHTML = `<h1>Settings</h1><div class="box"><b>TMDB API key</b><p class="mute" style="margin:4px 0 10px">A built-in key is included so art, ratings, cast and episode stills work out of the box. Paste your own TMDB v3 key to override it.</p><div class="flex"><input class="in" id="tk" value="${esc(S.settings.tmdbKey)}" placeholder="TMDB v3 API key (optional — built-in key used if blank)"><button class="btn" id="tks">Save</button></div></div>
-  <div class="box"><b>Shortcuts</b><p class="mute">Space/K play · I stats · P PiP · V subtitles · ←/→ ±3s · J/L ±10s · Shift+←/→ ±1s · ↑/↓ volume · M mute · F fullscreen · Esc close player</p></div>`;
+  <div class="box"><b>Shortcuts</b><p class="mute">Space/K play · I stats · P PiP · V subtitles · ←/→ ±3s · J/L ±10s · Shift+←/→ ±1s · ↑/↓ volume · M mute · F fullscreen · Esc close player</p></div>
+  <div class="box"><b>App log</b><p class="mute" style="margin:4px 0 10px">Live log: downloads, engine start errors, metadata fallback. Save it as a .txt and send it to the developer when something breaks.</p>
+  <div class="flex" style="margin-bottom:10px"><button class="btn sm" id="logr">Refresh</button><button class="btn sm ghost" id="logs">Save as .txt</button><button class="btn sm ghost" id="logc">Clear</button><span class="sp"></span><span class="mute" id="logmeta" style="font-size:12px"></span></div>
+  <pre id="logview" class="logview">Loading…</pre></div>
+  <div class="box"><b>Install diagnostics</b><p class="mute" style="margin:4px 0 10px">Where the app looks for Java and the engines on this machine.</p><pre id="diagview" class="logview">Loading…</pre></div>`;
   $('#tks').onclick = guard(async () => { await api('settings:set', { tmdbKey: $('#tk').value.trim() }); toast('Saved'); });
+  const loadLog = async () => { try { const t = await api('log:get'); const el = $('#logview'); if (!el) return; el.textContent = t; el.scrollTop = el.scrollHeight; const n = t.split('\n').length; $('#logmeta').textContent = n + ' lines'; } catch (e) { const el = $('#logview'); if (el) el.textContent = 'Could not read log: ' + e.message; } };
+  const loadDiag = async () => { try { $('#diagview').textContent = JSON.stringify(await api('diag:paths'), null, 2); } catch (e) { const el = $('#diagview'); if (el) el.textContent = 'Could not read diagnostics: ' + e.message; } };
+  await loadLog(); await loadDiag();
+  $('#logr').onclick = () => loadLog();
+  $('#logc').onclick = guard(async () => { await api('log:clear'); await loadLog(); toast('Log cleared'); });
+  $('#logs').onclick = () => { try { const blob = new Blob([$('#logview').textContent || ''], { type: 'text/plain' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'lumen-log.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Log saved'); } catch (e) { toast(e.message); } };
+  window.__logTimer = window.__logTimer || null; try { clearInterval(window.__logTimer); } catch {}
+  window.__logTimer = setInterval(() => { if (tab === 'settings' && $('#logview') && !document.hidden) loadLog(); }, 4000);
 }
 
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
