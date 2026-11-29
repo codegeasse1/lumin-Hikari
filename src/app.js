@@ -185,10 +185,13 @@ async function viewHome() {
   };
   const strem = (S.addons || []).filter(a => (a.manifest.catalogs || []).length);
   // Stremio row loader with skip-based pages for Show-all.
+  // NOTE: catalog metas carry no `type` — inject the catalog's type here,
+  // otherwise detail opens with type=undefined and the meta call 404s.
   const stLoader = (a, c) => async (page) => {
     const extra = page > 1 ? `skip=${(page - 1) * 100}` : undefined;
     const j = await api('stremio:catalog', a.base, c.type, c.id, extra);
-    return (j.metas || []).map(m => ({ ...m, base: a.base, provider: a.manifest.name }));
+    const ctype = c.type === 'tv' ? 'series' : (c.type || 'movie');
+    return (j.metas || []).map(m => ({ ...m, type: m.type || ctype, base: a.base, provider: a.manifest.name }));
   };
   if (sel === 'all' || multiOn()) {
     for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
@@ -331,7 +334,7 @@ const runSearch = guard(async (q) => {
   const res = $('#res'); if (!q) return res.innerHTML = ''; res.innerHTML = '<div class="empty">Searching…</div>'; let html = '';
   const jobs = [];
   for (const a of S.addons) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search')))
-    jobs.push(api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q)).then(j => ({ title: `${a.manifest.name} · ${c.type}`, items: (j.metas || []).map(m => ({ ...m, base: a.base })) })));
+    jobs.push(api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q)).then(j => ({ title: `${a.manifest.name} · ${c.type}`, items: (j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })) })));
   for (const n of tickedCs()) jobs.push(api('cs:search', n, q).then(items => ({ title: `${n} (CloudStream)`, items })));
   for (const n of tickedHk()) jobs.push(api('hk:search', n, q).then(items => ({ title: `${n} (Hikari)`, items })));
   for (const s of S.scrapers) jobs.push(api('hikari:search', s.name, q).then(items => ({ title: `${s.name} (scraper)`, items })));
@@ -382,7 +385,20 @@ async function openDetail(m) {
     else if (isCS) { const d = await api('cs:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
     else if (isHK) { const d = await api('hk:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
     else if (m.src) eps = await api('hikari:episodes', m.src, m.id);
-    else { const j = await api('stremio:meta', m.base, m.type, m.id); meta = { ...m, ...j.meta }; eps = (meta.videos || []).filter(v => v.season !== 0).map(v => ({ id: v.id, title: `S${v.season}E${v.episode}${v.title || v.name ? ' · ' + (v.title || v.name) : ''}` })); }
+    else {
+      // Stremio catalogue item. If the addon's own meta endpoint fails
+      // (404, offline), fall back to TMDB/Cinemeta enrichment so the click
+      // ALWAYS opens a usable detail page instead of doing nothing.
+      try {
+        const j = await api('stremio:meta', m.base, m.type || 'movie', m.id);
+        meta = { ...m, type: m.type || 'movie', ...j.meta };
+        eps = (meta.videos || []).filter(v => v.season !== 0).map(v => ({ id: v.id, title: `S${v.season}E${v.episode}${v.title || v.name ? ' · ' + (v.title || v.name) : ''}` }));
+      } catch (e) {
+        meta = { ...m, type: m.type || (/:\d+:\d+$/.test(String(m.id || '')) ? 'series' : 'movie') };
+        eps = [];
+      }
+      if (!eps.length && meta.type !== 'movie') eps = [{ id: m.id, title: meta.name || m.name || 'Play' }];
+    }
     // TMDB enrichment (built-in key, no user key needed): credits, trailer, backdrops, recommendations, facts.
     let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null, fullSrc = '', curSn = 1, videos = [], networks = [];
     if (typeof recCast !== 'undefined') { cast = recCast; studios = recStudios; trailer = recTrailer; shots = recShots; slides = recSlides; recs = recRecs; facts = recFacts; videos = recVideos || []; networks = recNets || []; tinfo = { id: m.id, rating: recRating }; }
