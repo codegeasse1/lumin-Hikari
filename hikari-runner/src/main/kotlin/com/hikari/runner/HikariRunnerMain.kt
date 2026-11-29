@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.jar.JarFile
+import java.util.zip.ZipFile
 
 /**
  * Standalone host for Hikari desktop extensions (.jar with manifest.json {mainClass: String | [String]}).
@@ -140,6 +141,14 @@ object HikariRunnerMain {
     private fun loadJar(path: String): JSONObject {
         val f = File(path)
         require(f.exists()) { "Extension file not found: $path" }
+        // `.cs3`-bridged providers (Cs3BridgeProvider subclasses) carry Dalvik
+        // plugins that this JVM cannot execute. When the host asks for it
+        // (`-Dhk.skipBridge=true`), their bundled `.cs3` files are extracted
+        // into `-Dhk.bridgeDir` for the CloudStream engine (which runs them
+        // natively) and the wrapper classes are skipped here — counted, never
+        // reported as load errors.
+        val (bridged, hasBridged) =
+            if (skipBridge) extractBridgedCs3(f) else emptyList<String>() to false
         val manifest = JarFile(f).use { jf ->
             val e = jf.getEntry("manifest.json") ?: error("manifest.json missing in ${f.name}")
             JSONObject(jf.getInputStream(e).bufferedReader().readText())
@@ -150,9 +159,14 @@ object HikariRunnerMain {
         val loader = URLClassLoader(arrayOf(f.toURI().toURL()), HikariRunnerMain::class.java.classLoader)
         val errors = JSONArray()
         var ok = 0
+        var skipped = 0
         for (n in names) {
             try {
                 val cls = loader.loadClass(n)
+                if (skipBridge && isBridgeSubclass(cls)) {
+                    skipped++
+                    continue
+                }
                 val inst = try { cls.getDeclaredConstructor().newInstance() } catch (_: NoSuchMethodException) { cls.getField("INSTANCE").get(null) }
                 val p = inst as HikariProvider
                 providers[p.id] = p
@@ -162,6 +176,66 @@ object HikariRunnerMain {
             }
         }
         return JSONObject().put("loaded", ok).put("errors", errors).put("providers", providersJson())
+            .put("skippedBridge", skipped).put("bridgedCs3", JSONArray(bridged)).put("hasBridgedCs3", hasBridged)
+    }
+
+    private val skipBridge: Boolean = System.getProperty("hk.skipBridge") == "true"
+    private val bridgeDir: File? = System.getProperty("hk.bridgeDir")?.takeIf { it.isNotBlank() }?.let { File(it) }
+
+    private fun isBridgeSubclass(cls: Class<*>): Boolean {
+        var c: Class<*>? = cls.superclass
+        while (c != null) {
+            if (c.name == "com.hikari.ext.providers.Cs3BridgeProvider") return true
+            c = c.superclass
+        }
+        return false
+    }
+
+    /**
+     * Copies every `cs3/*.cs3` bundled in [jarFile] into [bridgeDir] (the
+     * app's CloudStream plugin folder) for the CloudStream engine, which runs
+     * them natively. Files are versioned by jar size so an extension update
+     * never serves a stale plugin; stale versions of the same jar's files are
+     * swept. A pre-existing same-named user file wins (never overwritten).
+     *
+     * Returns (newly written files, jar bundles any `.cs3` at all).
+     */
+    private fun extractBridgedCs3(jarFile: File): Pair<List<String>, Boolean> {
+        val dir = bridgeDir ?: return emptyList<String>() to false
+        try {
+            ZipFile(jarFile).use { zf ->
+                val entries = zf.entries().toList().filter { e ->
+                    !e.isDirectory && e.name.startsWith("cs3/") && e.name.endsWith(".cs3", ignoreCase = true)
+                }
+                if (entries.isEmpty()) return emptyList<String>() to false
+                dir.mkdirs()
+                val jarBase = jarFile.nameWithoutExtension.replace(Regex("[^A-Za-z0-9]+"), "_")
+                val prefix = "hk-$jarBase-${jarFile.length()}-"
+                val userNames = dir.listFiles { f -> f.isFile }?.map { it.name.lowercase() }?.toSet() ?: emptySet()
+                val keep = HashSet<String>()
+                val written = ArrayList<String>()
+                for (e in entries) {
+                    val base = e.name.substringAfterLast('/')
+                    if (base.isBlank()) continue
+                    val target = File(dir, prefix + base)
+                    keep.add(target.name)
+                    if (target.exists() || userNames.contains(base.lowercase())) continue
+                    try {
+                        zf.getInputStream(e).use { inp -> target.outputStream().use { out -> inp.copyTo(out) } }
+                        written.add(target.absolutePath)
+                    } catch (_: Throwable) {
+                    }
+                }
+                try {
+                    dir.listFiles { f -> f.isFile && f.name.startsWith(prefix) && f.name !in keep }
+                        ?.forEach { runCatching { it.delete() } }
+                } catch (_: Throwable) {
+                }
+                return written to true
+            }
+        } catch (_: Throwable) {
+            return emptyList<String>() to false
+        }
     }
 
     private suspend fun dispatch(req: JSONObject): Any? = when (req.optString("op")) {

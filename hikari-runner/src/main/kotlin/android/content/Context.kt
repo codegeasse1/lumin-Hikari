@@ -18,6 +18,17 @@ abstract class Context {
 
     open fun getApplicationContext(): Context = this
     open fun getMainLooper(): Looper = Looper.getMainLooper()
+
+    /** Class loader for `dalvik.system.PathClassLoader(path, ctx.classLoader)` in the `.cs3` bridge. */
+    open fun getClassLoader(): ClassLoader = javaClass.classLoader
+
+    /** Resources for plugins that read display metrics / configuration off the context. */
+    open fun getResources(): android.content.res.Resources =
+        android.content.res.Resources(
+            android.content.res.AssetManager(),
+            android.util.DisplayMetrics(),
+            android.content.res.Configuration(),
+        )
 }
 
 /**

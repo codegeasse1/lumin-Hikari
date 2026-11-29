@@ -678,7 +678,9 @@ handlers['rpc:set'] = async (a) => {
 
 // ---- CloudStream JVM engine (headless bridge from cloudstream-desktop-unofficial) ----
 let csProc = null, csSeq = 0, csBuf = '', csErr = '', csProviders = [];
+let csStarting = null, csWant = false, csRestarts = 0, csLoadErrors = [];
 const csPend = new Map();
+const csFileLive = {}; // cs3 file path -> live provider names loaded from it
 const csCall = (op, payload = {}, timeout = 90000) => new Promise((resolve, reject) => {
   if (!csProc) return reject(new Error('CloudStream engine is not running. Start it in Extensions.'));
   const id = ++csSeq, t = setTimeout(() => { csPend.delete(id); reject(new Error(`CloudStream engine timed out (${op})`)); }, timeout);
@@ -686,6 +688,15 @@ const csCall = (op, payload = {}, timeout = 90000) => new Promise((resolve, reje
   try { csProc.stdin.write(JSON.stringify({ id, op, ...payload }) + '\n'); } catch (e) { clearTimeout(t); csPend.delete(id); reject(e); }
 });
 async function csStart() {
+  csWant = true;
+  if (csProc) return csProviders;
+  // Singleflight: concurrent kicks (home poll + install + retry) must never
+  // spawn two JVMs — the loser orphaned a process and wedged responses.
+  if (csStarting) return csStarting;
+  csStarting = _csStart().finally(() => { csStarting = null; });
+  return csStarting;
+}
+async function _csStart() {
   if (csProc) return csProviders;
   let args = bundledCsEngineArg();
   let cwd = args ? path.dirname(args) : null;
@@ -708,21 +719,56 @@ async function csStart() {
     try { const m = JSON.parse(line), w = csPend.get(m.id); if (w) { clearTimeout(w.t); csPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } catch {} } });
   p.stderr.on('data', (d) => { const s = String(d); csErr = (csErr + s).slice(-4000); for (const ln of s.split('\n').filter(Boolean).slice(-5)) logErr('[cs-engine]', ln.slice(0, 300)); });
   p.on('error', (e) => { csErr = e.message; logErr('[cs-engine] spawn failed:', e.message, '— java was:', javaBin()); });
-  p.on('exit', () => { csProc = null; csProviders = []; for (const w of csPend.values()) { clearTimeout(w.t); w.reject(new Error('CloudStream engine stopped. ' + csErr.split('\n').filter(Boolean).slice(-2).join(' '))); } csPend.clear(); });
+  p.on('exit', (code, signal) => {
+    csProc = null; csProviders = [];
+    logErr('[cs-engine] exited code=' + code + ' signal=' + signal + ' :: ' + csErr.split('\n').filter(Boolean).slice(-2).join(' '));
+    for (const w of csPend.values()) { clearTimeout(w.t); w.reject(new Error('CloudStream engine stopped. ' + csErr.split('\n').filter(Boolean).slice(-2).join(' '))); } csPend.clear();
+    // Unexpected death (crash/OOM/killed) self-heals: restart a few times with backoff.
+    if (csWant && code !== 0 && csRestarts < 3) { csRestarts++; setTimeout(() => { csStart().then(() => { csRestarts = 0; logInfo('CloudStream engine recovered (' + csProviders.length + ' providers)'); }).catch((e) => logErr('CloudStream restart failed:', e.message)); }, 10000 * csRestarts); }
+  });
   try { await csCall('ping', {}, 90000); } catch (e) { try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
   // Loads run in parallel: one hanging plugin must never stall the rest.
-  csProviders = await Promise.all(fs.readdirSync(dir).filter(f => f.endsWith('.cs3')).map(async (f) => {
-    try { const r = await csCall('plugin', { path: path.join(dir, f), trust: !!(store.settings && store.settings.csTrust) }, 120000); return r; }
-    catch (e) { console.warn('cs3 load failed', f, e.message); return null; }
-  })).then(() => csCall('providers').catch(() => csProviders)); // authoritative list after all loads settle
+  // Attribute live names per file (before/after diff around its own load) so
+  // the UI can link an installed plugin to its live provider even when the
+  // names differ ("AnikotoProvider" file vs "Anikoto" provider).
+  csLoadErrors = [];
+  await Promise.all(fs.readdirSync(dir).filter(f => f.endsWith('.cs3')).map(async (f) => {
+    const fp = path.join(dir, f), before = new Set(csProviders.map(p => p.name));
+    try {
+      const r = await csCall('plugin', { path: fp, trust: !!(store.settings && store.settings.csTrust) }, 120000);
+      const after = Array.isArray(r) ? r : await csCall('providers').catch(() => csProviders);
+      csProviders = after;
+      const fresh = after.map(p => p.name).filter(n => !before.has(n));
+      csFileLive[fp] = fresh.length ? fresh : (csFileLive[fp] || []);
+    } catch (e) { csLoadErrors.push(f + ': ' + e.message); }
+  }));
+  csLoadErrors = csLoadErrors.slice(-30);
   csProviders = await csCall('providers').catch(() => csProviders);
+  persistCsLive();
   return csProviders;
+}
+// Persist file -> live-names so Home links installed plugins to live
+// providers across restarts (matching survives the engine being down).
+function csFileToPlugin(base) {
+  for (const r of (store.cs3 || [])) for (const p of (r.plugins || [])) {
+    if ((p.internalName || p.name) + '.cs3' === base) return p;
+  }
+  return null;
+}
+function persistCsLive() {
+  try {
+    for (const [fp, names] of Object.entries(csFileLive)) {
+      const p = csFileToPlugin(path.basename(fp));
+      if (p) p.liveNames = names;
+    }
+    save();
+  } catch {}
 }
 const csItem = (provider) => (t) => { const j = t.json || {}; return { id: j.url, name: j.name, poster: j.posterUrl, type: /movie/i.test(j.type || '') ? 'movie' : 'series', releaseInfo: provider, src: 'cs:' + provider }; };
 handlers['cs:start'] = csStart;
-handlers['cs:stop'] = () => { if (csProc) csProc.kill(); return true; };
-handlers['cs:status'] = () => ({ running: !!csProc, providers: csProviders, err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
+handlers['cs:stop'] = () => { csWant = false; if (csProc) csProc.kill(); return true; };
+handlers['cs:status'] = () => ({ running: !!csProc, providers: csProviders, errors: csLoadErrors.slice(-10), err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
 handlers['cs:search'] = async (provider, q) => (await csCall('search', { provider, query: q, page: 1 })).map(csItem(provider));
 handlers['cs:main'] = async (provider, name, data, horiz, page) => {
   const k = `cs:${provider}|${name}|${data}|${page || 1}`;
@@ -750,10 +796,13 @@ handlers['cs3:install'] = async (repoUrl, name) => {
     logInfo(`Installed "${p.name}" — loading into engine in background…`);
     csStart().then(async () => {
       try {
-        await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000);
+        const fp = path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), before = new Set(csProviders.map(x => x.name));
+        await csCall('plugin', { path: fp, trust: !!store.settings.csTrust }, 120000);
         csProviders = await csCall('providers').catch(() => csProviders);
+        const fresh = csProviders.map(x => x.name).filter(n => !before.has(n));
+        if (fresh.length) { p.liveNames = fresh; csFileLive[fp] = fresh; save(); }
         logInfo(`CloudStream provider live: ${p.name} (${csProviders.length} total)`);
-      } catch (e) { logErr('cs3 install/load:', e.message); }
+      } catch (e) { csLoadErrors.push(`${p.internalName || p.name}.cs3: ` + e.message); logErr('cs3 install/load:', e.message); }
     }).catch(e => logErr('cs3 install/load:', e.message));
   }
   return r;
@@ -798,6 +847,9 @@ app.on('before-quit', () => { try { csProc && csProc.kill(); } catch {} });
 
 // ---- Hikari extension host (.jar extensions via the standalone hikari-runner) ----
 let hkProc = null, hkSeq = 0, hkBuf = '', hkErr = '', hkProviders = [], hkErrors = [];
+let hkStarting = null, hkWant = false, hkRestarts = 0;
+const hkFileLive = {}; // jar path -> live provider ids loaded from it
+const hkBridgeJars = {}; // jar path -> true when it bundles .cs3 for the CS engine
 const hkPend = new Map(), hkMedia = new Map(), hkEps = new Map();
 const keep = (m, k, v) => { m.set(k, v); if (m.size > 4000) m.delete(m.keys().next().value); };
 const hkCall = (op, payload = {}, timeout = 120000) => new Promise((resolve, reject) => {
@@ -827,10 +879,57 @@ function wvCapture(m) {
 const hkJarDir = () => { const d = path.join(dataDir(), 'hikari'); fs.mkdirSync(d, { recursive: true }); return d; };
 const hkJarFile = (name) => path.join(hkJarDir(), name.replace(/[^\w.-]+/g, '_') + '.jar');
 async function hkLoadJar(file) {
+  const before = new Set(hkProviders.map(p => p.id));
   const r = await hkCall('load', { path: file }, 120000); hkProviders = r.providers;
-  hkErrors = hkErrors.concat(r.errors || []).slice(-30); return r;
+  hkErrors = hkErrors.concat(r.errors || []).slice(-30);
+  // Attribute live ids per jar so the UI links an installed plugin to its
+  // live providers even when the names differ ("CNC Verse" vs "cnc|...").
+  hkFileLive[file] = (hkProviders || []).map(p => p.id).filter(id => !before.has(id));
+  hkBridgeJars[file] = !!(r && r.hasBridgedCs3);
+  persistHkLive();
+  // `.cs3`-bridged jars run through the CS engine: hand fresh extractions over.
+  if (r && r.bridgedCs3 && r.bridgedCs3.length) await bridgeCs3ToCs(r.bridgedCs3);
+  return r;
 }
+// Persist jar -> live-ids + bridged flags so Home links installed plugins to
+// live providers across restarts (matching survives the engine being down).
+function persistHkLive() {
+  try {
+    for (const r of (store.hikari || [])) for (const p of (r.plugins || [])) {
+      const f = hkJarFile(p.name);
+      if (hkFileLive[f]) p.liveIds = hkFileLive[f];
+      p.bridgedCs = hkBridgeJars[f] === true;
+    }
+    save();
+  } catch {}
+}
+// Load `.cs3` files extracted from Hikari jars into the running CS engine.
+let bridging = false;
+async function bridgeCs3ToCs(paths) {
+  const fresh = (paths || []).filter(p => p && fs.existsSync(p));
+  if (!fresh.length || bridging) return;
+  bridging = true;
+  try {
+    await csStart();
+    for (const f of fresh) {
+      try { await csCall('plugin', { path: f, trust: !!(store.settings && store.settings.csTrust) }, 120000); }
+      catch (e) { logErr('bridged cs3 load failed', path.basename(f), e.message); }
+    }
+    try { csProviders = await csCall('providers'); persistCsLive(); } catch {}
+  } finally { bridging = false; }
+}
+// CloudStream engine's lib dir (cloudstream3 runtime the hk bridge needs on
+// its classpath). Null when the engine bundle is missing.
+const csLibDir = () => { try { const a = bundledCsEngineArg(); if (!a) return null; const d = path.join(path.dirname(a), 'lib'); return fs.existsSync(d) ? d : null; } catch { return null; } };
 async function hkStart() {
+  hkWant = true;
+  if (hkProc) return hkProviders;
+  // Singleflight: concurrent kicks must never spawn two JVMs.
+  if (hkStarting) return hkStarting;
+  hkStarting = _hkStart().finally(() => { hkStarting = null; });
+  return hkStarting;
+}
+async function _hkStart() {
   if (hkProc) return hkProviders;
   const st = store.settings;
   const lib = (st.hikariLib && fs.existsSync(st.hikariLib) && st.hikariLib)
@@ -838,14 +937,27 @@ async function hkStart() {
     || (path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')).replace('app.asar', 'app.asar.unpacked');
   if (!fs.existsSync(lib)) { logErr('Hikari runner lib missing at', lib, '(bundled hikari-runner missing?)'); throw new Error('Hikari engine files are missing from this install — reinstall Lumen.'); }
   hkErr = ''; hkBuf = ''; hkErrors = [];
-  const p = spawn(javaBin(), ['-Xmx768m', '-Dlumen.home=' + dataDir(), '-cp', path.join(lib, '*'), 'com.hikari.runner.HikariRunnerMain'], { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
+  const csLib = csLibDir();
+  const cs3dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(cs3dir, { recursive: true });
+  const cp = [path.join(lib, '*')].concat(csLib ? [path.join(csLib, '*')] : []);
+  // CloudStream runtime on the classpath: `.cs3`-bridged providers link
+  // against it. Bridged wrappers are skipped (their plugins run in the CS
+  // engine instead) — unless the engine bundle is missing, in which case the
+  // wrappers still try in-process and report real errors.
+  const args = ['-Xmx768m', '-Dlumen.home=' + dataDir(), '-Dhk.skipBridge=' + (csLib ? 'true' : 'false'), '-Dhk.bridgeDir=' + cs3dir, '-cp', cp.join(path.delimiter), 'com.hikari.runner.HikariRunnerMain'];
+  const p = spawn(javaBin(), args, { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { hkBuf += d; let i; while ((i = hkBuf.indexOf('\n')) >= 0) { const line = hkBuf.slice(0, i); hkBuf = hkBuf.slice(i + 1); let m; try { m = JSON.parse(line); } catch { continue; }
     if (m.cb === 'webview') { const reply = (results) => { try { p.stdin.write(JSON.stringify({ op: 'cbresult', cid: m.cid, results }) + '\n'); } catch {} }; wvCapture(m).then(reply).catch(() => reply([])); continue; }
     const w = hkPend.get(m.id); if (w) { clearTimeout(w.t); hkPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } });
   p.stderr.on('data', (d) => { const s = String(d); hkErr = (hkErr + s).slice(-4000); for (const ln of s.split('\n').filter(Boolean).slice(-5)) logErr('[hk-engine]', ln.slice(0, 300)); });
   p.on('error', (e) => { hkErr = e.message; logErr('[hk-engine] spawn failed:', e.message, '— java was:', javaBin()); });
-  p.on('exit', () => { hkProc = null; hkProviders = []; for (const w of hkPend.values()) { clearTimeout(w.t); w.reject(new Error('Hikari engine stopped. ' + hkErr.split('\n').filter(Boolean).slice(-2).join(' '))); } hkPend.clear(); });
+  p.on('exit', (code, signal) => {
+    hkProc = null; hkProviders = [];
+    logErr('[hk-engine] exited code=' + code + ' signal=' + signal + ' :: ' + hkErr.split('\n').filter(Boolean).slice(-2).join(' '));
+    for (const w of hkPend.values()) { clearTimeout(w.t); w.reject(new Error('Hikari engine stopped. ' + hkErr.split('\n').filter(Boolean).slice(-2).join(' '))); } hkPend.clear();
+    if (hkWant && code !== 0 && hkRestarts < 3) { hkRestarts++; setTimeout(() => { hkStart().then(() => { hkRestarts = 0; logInfo('Hikari engine recovered (' + hkProviders.length + ' providers)'); }).catch((e) => logErr('Hikari restart failed:', e.message)); }, 10000 * hkRestarts); }
+  });
   try { await hkCall('ping', {}, 60000); } catch (e) { try { p.kill(); } catch {} throw new Error('Hikari engine failed to start: ' + (hkErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   // Loads run in parallel: one hanging extension must never stall the rest.
   await Promise.all(fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar')).map(async (f) => {
@@ -856,7 +968,7 @@ async function hkStart() {
 }
 const hkItem = (provider) => (m) => { keep(hkMedia, provider + '|' + m.id, m); return { id: m.id, name: m.title, poster: m.posterUrl, type: m.type === 'MOVIE' ? 'movie' : 'series', releaseInfo: m.year || provider, src: 'hk:' + provider }; };
 handlers['hk:start'] = hkStart;
-handlers['hk:stop'] = () => { if (hkProc) hkProc.kill(); return true; };
+handlers['hk:stop'] = () => { hkWant = false; if (hkProc) hkProc.kill(); return true; };
 handlers['hk:status'] = () => ({ running: !!hkProc, providers: hkProviders, errors: hkErrors, err: hkErr.split('\n').filter(Boolean).slice(-3).join(' ') });
 handlers['hk:add'] = async (url) => {
   let u = url.trim(); const gh = u.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)\/?$/);
@@ -884,7 +996,17 @@ handlers['hk:install'] = async (repoUrl, name) => {
   }).catch(e => { logErr('hk install/load:', e.message); });
   return store.hikari;
 };
-handlers['hk:uninstall'] = async (repoUrl, name) => { try { fs.unlinkSync(hkJarFile(name)); } catch {} const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name); p.installed = false; save(); return store.hikari; };
+handlers['hk:uninstall'] = async (repoUrl, name) => {
+  const jf = hkJarFile(name);
+  try { fs.unlinkSync(jf); } catch {}
+  // Sweep this jar's bridged `.cs3` copies so they stop loading in CS engine.
+  try {
+    const pre = 'hk-' + path.basename(jf, '.jar').replace(/[^A-Za-z0-9]+/g, '_') + '-';
+    for (const f of fs.readdirSync(path.join(dataDir(), 'cs3'))) if (f.startsWith(pre)) fs.unlinkSync(path.join(dataDir(), 'cs3', f));
+  } catch {}
+  const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name);
+  p.installed = false; p.liveIds = []; p.bridgedCs = false; save(); return store.hikari;
+};
 const _rm = handlers['remove'];
 handlers['remove'] = (kind, key) => { if (kind === 'hikari') { store.hikari = (store.hikari || []).filter(r => r.url !== key); save(); return store; } return _rm(kind, key); };
 handlers['hk:catalog'] = async (provider, catalogId, page) => {

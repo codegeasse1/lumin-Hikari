@@ -22,7 +22,7 @@ function installedProviders() {
   const guessTypes = (t) => { const s = String(t || '').toLowerCase(), r = []; if (/movie/.test(s)) r.push('movie'); if (/tv|series|show/.test(s)) r.push('series'); if (/anime/.test(s)) r.push('anime'); if (/doc/.test(s)) r.push('doc'); if (/live/.test(s)) r.push('live'); return r; };
   for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
     if (!p.installed) continue;
-    const live = liveCs[String(p.name).toLowerCase()], key = PKEY('cs', p.name);
+    const live = csLiveFor(p.name), key = PKEY('cs', p.name);
     if (seen.has(key)) continue; seen.add(key);
     out.push({ kind: 'cs', id: p.name, name: p.name, sub: (live && live.lang) || 'cloudstream', live: !!live,
       types: live ? (live.types || []) : [...new Set((p.tvTypes || []).flatMap(guessTypes))],
@@ -30,7 +30,7 @@ function installedProviders() {
   }
   for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
     if (!p.installed) continue;
-    const live = liveHk[String(p.name).toLowerCase()], id = (live && live.id) || p.name, key = PKEY('hk', id);
+    const lives = hkLiveListFor(p.name), live = lives[0], id = (live && live.id) || p.name, key = PKEY('hk', id);
     if (seen.has(key)) continue; seen.add(key);
     out.push({ kind: 'hk', id, name: p.name, sub: 'hikari', live: !!live,
       types: live ? (live.types || []).map(t => String(t).toLowerCase()) : [...new Set((p.tvTypes || []).flatMap(guessTypes))],
@@ -93,6 +93,46 @@ const hkFailFor = (pname) => {
   if (!n) return null;
   return (S.hkErrors || []).find(e => { const m = normName(String(e).split(':')[0]); return m && (m.includes(n) || n.includes(m)); }) || null;
 };
+// A failed CloudStream plugin must say FAILED, never "starting".
+const csFailFor = (fname) => {
+  const n = normName(fname);
+  if (!n) return null;
+  return (S.csErrors || []).find(e => { const m = normName(String(e).split(':')[0]); return m && (m.includes(n) || n.includes(m)); }) || null;
+};
+// Live-engine lookups that survive renames: an installed plugin links to its
+// live provider through the recorded file->live mapping (built at load time),
+// falling back to exact name match. Returns the live provider object or null.
+const csLiveFor = (installedName) => {
+  const n = String(installedName).toLowerCase();
+  for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
+    if (String(p.name).toLowerCase() !== n) continue;
+    for (const ln of (p.liveNames || [])) { const hit = (S.csProviders || []).find(x => x.name === ln); if (hit) return hit; }
+  }
+  return (S.csProviders || []).find(x => String(x.name).toLowerCase() === n) || null;
+};
+const hkLiveListFor = (installedName) => {
+  const n = String(installedName).toLowerCase(), out = [];
+  for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
+    if (String(p.name).toLowerCase() !== n) continue;
+    for (const id of (p.liveIds || [])) { const hit = (S.hkProviders || []).find(x => x.id === id); if (hit && !out.includes(hit)) out.push(hit); }
+  }
+  if (!out.length) { const hit = (S.hkProviders || []).find(x => String(x.name || '').toLowerCase() === n); if (hit) out.push(hit); }
+  return out;
+};
+// Reverse maps: live provider name/id -> installed plugin name (for pend keys
+// so a live row clears the right "starting" placeholder).
+const csInstalledFor = (liveName) => {
+  for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
+    if ((p.liveNames || []).includes(liveName)) return p.name;
+  }
+  return liveName;
+};
+const hkInstalledFor = (liveId) => {
+  for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
+    if ((p.liveIds || []).includes(liveId)) return p.name;
+  }
+  return null;
+};
 
 // "Engine starting…" placeholders for installed-but-not-live providers, so
 // the user sees what is coming instead of a missing catalogue.
@@ -102,12 +142,27 @@ function pendingEngineHtml() {
   const out = [];
   const liveCs = new Set((S.csProviders || []).map(p => String(p.name).toLowerCase()));
   const liveHk = new Set((S.hkProviders || []).flatMap(p => [String(p.id).toLowerCase(), String(p.name || '').toLowerCase()]));
+  const csMappedLive = new Set();
   for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
-    if (!p.installed || liveCs.has(String(p.name).toLowerCase())) continue;
-    out.push({ kind: 'cs', label: 'CloudStream', name: p.name, fail: null });
+    if (!p.installed || !(p.liveNames || []).some(n => liveCs.has(String(n).toLowerCase()))) continue;
+    csMappedLive.add(String(p.name).toLowerCase());
+  }
+  const hkMappedLive = new Set();
+  for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
+    const ids = (p.liveIds || []).map(x => String(x).toLowerCase());
+    if (!p.installed || !ids.some(id => liveHk.has(id))) continue;
+    hkMappedLive.add(String(p.name).toLowerCase());
+  }
+  for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
+    const n = String(p.name).toLowerCase();
+    if (!p.installed || liveCs.has(n) || csMappedLive.has(n)) continue;
+    out.push({ kind: 'cs', label: 'CloudStream', name: p.name, fail: csFailFor(p.name) });
   }
   for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
-    if (!p.installed || liveHk.has(String(p.name).toLowerCase())) continue;
+    const n = String(p.name).toLowerCase();
+    // Bridged jars run inside the CloudStream engine — their rows render as
+    // CS rows, so no Hikari placeholder may claim the engine is down.
+    if (!p.installed || p.bridgedCs || liveHk.has(n) || hkMappedLive.has(n)) continue;
     out.push({ kind: 'hk', label: 'Hikari', name: p.name, fail: hkFailFor(p.name) });
   }
   if (!out.length) return '';
@@ -138,7 +193,7 @@ async function viewHome() {
   try { clearInterval(homePoll); } catch {} homePoll = null;
   // Pull fresh live-engine state every time (engines finish starting in the
   // background, so "engine starting…" must clear on its own).
-  try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); } catch {}
+  try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); if (st && st.errors) S.csErrors = st.errors; } catch {}
   try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); if (st && st.errors) S.hkErrors = st.errors; } catch {}
   // JVM engines boot async — kick any installed-but-down engine now so its
   // catalogue rows fill in below instead of never appearing.
@@ -256,7 +311,9 @@ async function viewHome() {
     // One slow/dead provider can no longer stall the rest.
     const feed = orderedFeed();
     await Promise.allSettled(feed.map((f) => (async () => {
-      const pend = (f.kind === 'cs' ? 'cs:' : 'hk:') + String(f.id).toLowerCase();
+      // Pend key uses the INSTALLED plugin name so a live row clears the
+      // matching "starting" placeholder even when names differ.
+      const pend = (f.kind === 'cs' ? 'cs:' : 'hk:') + String(f.kind === 'cs' ? csInstalledFor(f.id) : (hkInstalledFor(f.id) || f.id)).toLowerCase();
       if (f.kind === 'cs') {
         const p = (S.csProviders || []).find(x => x.name === f.id);
         if (!p || !p.hasMainPage || !(p.mainPage || []).length) return;
@@ -350,8 +407,16 @@ async function viewHome() {
       if (a && a.providers) S.csProviders = a.providers;
       if (b && b.providers) S.hkProviders = b.providers;
       if (b && b.errors) S.hkErrors = b.errors;
+      if (a && a.errors) S.csErrors = a.errors;
       if (a) S.csRunning = !!a.running;
       if (b) S.hkRunning = !!b.running;
+      // An engine that died while on home must restart itself, not sit on
+      // "not running" until the user navigates away and back.
+      try {
+        const csDown = !S.csRunning && (S.cs3 || []).some(r => (r.plugins || []).some(p => p.installed));
+        const hkDown = !S.hkRunning && (S.hikari || []).some(r => (r.plugins || []).some(p => p.installed && !p.bridgedCs));
+        if ((csDown || hkDown) && !startingEngines) ensureEngines();
+      } catch {}
     } catch {}
     if (sig() !== last) { last = sig(); const st = $('#view') ? $('#view').scrollTop : 0; try { await views.home(); } catch {} const nv = $('#view'); if (nv) nv.scrollTop = st; }
   }, 4000);
@@ -777,6 +842,26 @@ function refreshSubSelect() {
   tracks.forEach((t, i) => { try { sel.add(new Option(t.label || t.language || ('Subtitle ' + (i + 1)), i)); } catch {} });
   try { sel.value = String(cur); } catch {}
 }
+// HLS rendition picker: filled from the playing manifest's levels, Auto by
+// default. Only enabled for HLS streams with more than one rendition.
+function setupQualMenu() {
+  const qsel = $('#pqual'); if (!qsel) return;
+  qsel.innerHTML = '<option value="-1">Auto</option>'; qsel.disabled = true; qsel.value = '-1';
+  if (!hls) return;
+  const fill = () => {
+    try {
+      const lv = hls.levels || [];
+      if (lv.length > 1) {
+        qsel.disabled = false;
+        const cur = qsel.value || '-1';
+        qsel.innerHTML = '<option value="-1">Auto</option>' + lv.map((l, i) => `<option value="${i}">${l.height ? l.height + 'p' : (l.bitrate ? Math.round(l.bitrate / 1000) + 'k' : 'L' + (i + 1))}</option>`).join('');
+        if ([...qsel.options].some(o => o.value === cur)) qsel.value = cur;
+      }
+    } catch {}
+  };
+  try { hls.on(Hls.Events.MANIFEST_PARSED, fill); } catch {}
+  fill();
+}
 // Try ONE server; resolves when video actually plays, rejects on error/timeout so the caller can try the next.
 function tryPlayOnce(s, title, bg) {
   return new Promise(async (resolve, reject) => {
@@ -809,6 +894,7 @@ function tryPlayOnce(s, title, bg) {
       vid.addEventListener('error', onErr, { once: true });
       if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {} hls.loadSource(item.url); hls.attachMedia(vid); }
       else { try { vid.src = item.url; } catch (e) { return fail(e); } }
+      setupQualMenu();
       try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
     } catch (e) { reject(e); }
   });
@@ -877,12 +963,33 @@ window.openPlayerServers = () => {
   if (!dr.hidden && dr.dataset.k === 'Servers') { dr.hidden = true; return; }
   dr.dataset.k = 'Servers'; dr.hidden = false;
   const order = [['nuvio', 'Nuvio'], ['hikari', 'Hikari'], ['cloudstream', 'CloudStream'], ['stremio', 'Stremio']];
+  // Quality buckets parsed from server titles ("VegaMovies 1080p", "4K", ...).
+  // Picking a quality filters the list; the play button then tries that
+  // quality's servers first.
+  const qOf = (s) => {
+    const t = `${s.title || ''} ${s.name || ''}`;
+    const m = t.match(/(\d{3,4})p/i); if (m) return m[1] + 'p';
+    if (/4K|UHD|2160/i.test(t)) return '4K';
+    if (/1080/i.test(t)) return '1080p';
+    if (/720/i.test(t)) return '720p';
+    if (/480/i.test(t)) return '480p';
+    if (/\bHD\b/i.test(t)) return 'HD';
+    if (/CAM|HDCAM|TELESYNC|\bTS\b|\bTC\b/i.test(t)) return 'CAM';
+    return 'Other';
+  };
+  const qRank = (q) => q === '4K' ? 5000 : (/^(\d+)p$/.test(q) ? +q.replace('p', '') : (q === 'HD' ? 1 : 0));
+  let qf = 'all';
   const draw = (f) => {
     const q = (f || '').trim().toLowerCase();
+    const quals = [...new Set(c.servers.map(qOf))].sort((a, b) => qRank(b) - qRank(a) || (a < b ? -1 : 1));
+    const qCount = (w) => c.servers.filter(s => qOf(s) === w).length;
     dr.innerHTML = `<div class="flex"><h3 class="sp">Servers · ${c.servers.length}</h3><button class="btn sm ghost" id="drclose">✕</button></div>`
+      + `<div class="qchips" style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0"><button class="chip${qf === 'all' ? ' on' : ''}" data-q="all">All · ${c.servers.length}</button>`
+      + quals.map(w => `<button class="chip${qf === w ? ' on' : ''}" data-q="${esc(w)}">${esc(w)} · ${qCount(w)}</button>`).join('') + `</div>`
       + `<input class="in" id="drq" placeholder="Filter servers…" value="${esc(f || '')}">`
       + order.map(([k, label]) => {
         const rows = c.servers.map((s, i) => ({ s, i })).filter(({ s }) => engineOf(s) === k)
+          .filter(({ s }) => (qf === 'all' || qOf(s) === qf))
           .filter(({ s }) => !q || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(q));
         if (!rows.length) return '';
         return `<div class="drg"><b>${label}</b><span class="tag">${rows.length}</span></div>` + rows.map(({ s, i }) => {
@@ -892,6 +999,7 @@ window.openPlayerServers = () => {
         }).join('');
       }).join('');
     $('#drclose').onclick = () => dr.hidden = true;
+    dr.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { qf = b.dataset.q; draw($('#drq') ? $('#drq').value : ''); });
     const fq = $('#drq'); if (fq) fq.oninput = () => { const val = fq.value; let pos = 0; try { pos = fq.selectionStart; } catch {} draw(val); const nq = $('#drq'); if (nq) { nq.focus(); try { nq.setSelectionRange(pos, pos); } catch {} } };
     dr.querySelectorAll('[data-gi]').forEach(b => b.onclick = () => { dr.hidden = true; playFromList(c.servers, +b.dataset.gi, c.title, c.meta, c.eps, c.epIdx); });
   };
@@ -914,7 +1022,7 @@ async function playEpisode(i) {
 }
 vid.onplaying = ploadHide;
 vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
-let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
+let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } } catch {} $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
 const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
@@ -923,6 +1031,7 @@ $('#pm').onclick = () => vid.muted = !vid.muted; $('#vol').oninput = (e) => vid.
 $('#pfs').onclick = () => document.fullscreenElement ? document.exitFullscreen() : $('#player').requestFullscreen();
 $('#pspeed').onchange = (e) => vid.playbackRate = +e.target.value;
 $('#psub').onchange = (e) => [...vid.textTracks].forEach((t, i) => t.mode = i === +e.target.value ? 'showing' : 'disabled');
+$('#pqual').onchange = (e) => { try { if (hls) hls.currentLevel = +e.target.value; } catch {} };
 vid.addEventListener('loadedmetadata', refreshSubSelect);
 try { if (vid.textTracks && vid.textTracks.addEventListener) vid.textTracks.addEventListener('addtrack', () => setTimeout(refreshSubSelect, 300)); } catch {}
 $('#seek').oninput = (e) => vid.currentTime = vid.duration * e.target.value / 1000;
