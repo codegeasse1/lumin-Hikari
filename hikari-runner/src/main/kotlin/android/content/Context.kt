@@ -47,7 +47,7 @@ object DesktopContext : Context() {
         FileSharedPreferences(File(File(homeDir(), "prefs").apply { mkdirs() }, "$name.properties"))
 
     override fun getSystemService(name: String): Any? = when (name) {
-        CONNECTIVITY_SERVICE, "connectivity" -> android.net.ConnectivityManager()
+        CONNECTIVITY_SERVICE -> android.net.ConnectivityManager()
         else -> null
     }
 }

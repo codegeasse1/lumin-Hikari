@@ -94,7 +94,12 @@ jobs:
           Remove-Item cs-src -Recurse -Force
       - name: Build hikari-runner engine
         working-directory: hikari-runner
-        run: .\gradlew.bat installDist
+        run: .\gradlew.bat installDist 2>&1 | Tee-Object hikari-build.log; exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: hikari-build-log
+          path: hikari-runner/hikari-build.log
       - name: Build Windows installers (exe + msi)
         run: |
           npx electron-builder --win > build-win.log 2>&1
@@ -106,6 +111,7 @@ jobs:
       - name: Exfiltrate build log on failure
         if: failure()
         run: |
+          if (-not (Test-Path build-win.log)) { Write-Host 'no build-win.log to exfiltrate'; exit 0 }
           git config user.name "ci-log"
           git config user.email "ci-log@local"
           git checkout --orphan ci-logs 2>$null
