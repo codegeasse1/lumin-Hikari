@@ -1,6 +1,6 @@
 {
   "name": "lumen-desktop",
-  "version": "1.5.5",
+  "version": "1.6.0",
   "description": "Universal streaming desktop client: Stremio addons, Nuvio scrapers, Hikari scrapers, CloudStream repos",
   "main": "src/main.js",
   "scripts": {
@@ -15,7 +15,8 @@
     "ws": "^8.18.0",
     "axios": "^1.7.9",
     "cheerio-without-node-native": "^0.20.2",
-    "crypto-js": "^4.2.0"
+    "crypto-js": "^4.2.0",
+    "@fontsource-variable/plus-jakarta-sans": "^5.1.0"
   },
   "devDependencies": {
     "electron": "^33.2.0",

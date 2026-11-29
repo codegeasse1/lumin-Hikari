@@ -191,12 +191,12 @@ async function viewHome() {
 // ---------- provider dialogs ----------
 async function openProvDialog() {
   const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
-  modal.innerHTML = '<div class="sheet" style="width:min(760px,94vw)"><div class="empty">Loading providers…</div></div>';
+  modal.innerHTML = '<div class="sheet provsheet"><div class="empty">Loading providers…</div></div>';
   try { S = await api('store:get'); } catch {}
   // Pull live engine state so installed-but-starting engines are labelled, not hidden.
   try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; } catch {}
   try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; } catch {}
-  const provs = installedProviders(), sel = selProv(), multi = multiOn();
+  const provs = installedProviders();
   let typeF = '';
   const types = [['movie', 'Movies'], ['series', 'Series'], ['anime', 'Anime'], ['doc', 'Docs'], ['live', 'Live']];
   const match = (p) => !typeF || (p.types || []).some(t => String(t).toLowerCase().includes(typeF)) || (!(p.types || []).length);
@@ -207,6 +207,7 @@ async function openProvDialog() {
     return `${esc(p.sub)} · installed (engine starting…)`;
   };
   const render = () => {
+    const sel = selProv(), multi = multiOn();
     const list = provs.filter(match);
     $('.sheet').innerHTML = `<h1 style="font-size:22px">${multi ? 'Manage Home Screen Feed' : 'Select Provider'}</h1>
     <p class="mute">${multi ? 'Mix, reorder, and customize multiple providers.' : 'Choose a provider to display on your Home Screen.'}</p>
@@ -233,7 +234,7 @@ async function openProvDialog() {
     host.querySelectorAll('[data-rmf]').forEach(b => b.onclick = guard(async () => { const off2 = [...((S.settings && S.settings.feedOff) || []), b.dataset.rmf]; await api('settings:set', { feedOff: off2 }); await refresh(); render(); }));
     host.querySelectorAll('[data-addf]').forEach(b => b.onclick = guard(async () => { const off2 = ((S.settings && S.settings.feedOff) || []).filter(k => k !== b.dataset.addf); await api('settings:set', { feedOff: off2 }); await refresh(); render(); }));
   };
-  modal.innerHTML = '<div class="sheet" style="width:min(760px,94vw)"></div>';
+  modal.innerHTML = '<div class="sheet provsheet"></div>';
   render();
 }
 function viewSearch() {
@@ -261,7 +262,7 @@ async function openDetail(m) {
   try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === 'home'));
   const v = $('#view'); v.scrollTop = 0;
-  v.innerHTML = '<div class="dpage"><div class="empty">Loading…</div></div>';
+  v.innerHTML = '<div class="dpage"><div class="dx-skel"><div class="sk a"></div><div class="sk b"></div><div class="sk c"></div><div class="sk d"></div></div></div>';
   try {
     let meta = m, eps = [];
     const fromRec = m.src === 'tmdb:rec';
@@ -276,7 +277,7 @@ async function openDetail(m) {
       meta = { ...m, src: isTMDB ? ('tmdb:' + (tid || full.id)) : m.src, poster: m.poster || full.meta.poster, backdrop: full.meta.backdrop || m.backdrop || m.poster,
         description: full.meta.overview, year: full.meta.year || m.year, genres: full.meta.genres, runtime: fmtMin(full.meta.runtime),
         rating: full.meta.rating, release: full.meta.release };
-      var recCast = full.cast, recStudios = full.studios, recTrailer = full.trailer, recShots = full.shots, recSlides = full.slides, recRecs = full.recs, recFacts = full.facts, recRating = full.meta.rating;
+      var recCast = full.cast, recStudios = full.studios, recTrailer = full.trailer, recShots = full.shots, recSlides = full.slides, recRecs = full.recs, recFacts = full.facts, recRating = full.meta.rating, recVideos = full.videos, recNets = full.networks;
       // Nuvio-row series: build the episode list from season 1 so streams resolve per episode.
       if (isTMDB && meta.type !== 'movie') {
         const sid = tid || full.id;
@@ -292,8 +293,8 @@ async function openDetail(m) {
     else if (m.src) eps = await api('hikari:episodes', m.src, m.id);
     else { const j = await api('stremio:meta', m.base, m.type, m.id); meta = { ...m, ...j.meta }; eps = (meta.videos || []).filter(v => v.season !== 0).map(v => ({ id: v.id, title: `S${v.season}E${v.episode}${v.title || v.name ? ' · ' + (v.title || v.name) : ''}` })); }
     // TMDB enrichment (built-in key, no user key needed): credits, trailer, backdrops, recommendations, facts.
-    let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null, fullSrc = '', curSn = 1;
-    if (typeof recCast !== 'undefined') { cast = recCast; studios = recStudios; trailer = recTrailer; shots = recShots; slides = recSlides; recs = recRecs; facts = recFacts; tinfo = { id: m.id, rating: recRating }; }
+    let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null, fullSrc = '', curSn = 1, videos = [], networks = [];
+    if (typeof recCast !== 'undefined') { cast = recCast; studios = recStudios; trailer = recTrailer; shots = recShots; slides = recSlides; recs = recRecs; facts = recFacts; videos = recVideos || []; networks = recNets || []; tinfo = { id: m.id, rating: recRating }; }
     else {
       // One unified call: TMDB when a working key exists, otherwise IMDb-suggest -> Cinemeta,
       // so every movie/series from every extension gets cast, trailer, backdrops, facts.
@@ -302,7 +303,7 @@ async function openDetail(m) {
         const full = await api('meta:full', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year, imdb);
         fullSrc = full.src; tinfo = { id: full.id, rating: full.meta.rating, imdbId: full.imdbId };
         if (!meta.poster || !meta.backdrop) meta = { ...meta, poster: meta.poster || full.meta.poster, backdrop: meta.backdrop || full.meta.backdrop };
-        cast = full.cast; studios = full.studios; trailer = full.trailer; shots = full.shots; slides = full.slides; recs = full.recs; facts = full.facts;
+        cast = full.cast; studios = full.studios; trailer = full.trailer; shots = full.shots; slides = full.slides; recs = full.recs; facts = full.facts; videos = full.videos || []; networks = full.networks || [];
         if (full.meta.rating) tinfo.rating = full.meta.rating;
         if (!meta.description && full.meta.overview) meta = { ...meta, description: full.meta.overview };
         if (!meta.runtime && full.meta.runtime) meta = { ...meta, runtime: fmtMin(full.meta.runtime) };
@@ -337,44 +338,86 @@ async function openDetail(m) {
       if (facts.countries && facts.countries.length) parts.push(facts.countries.join(', '));
       return parts.length ? `<div class="dfacts">${parts.map(esc).join(' &nbsp;·&nbsp; ')}</div>` : '';
     })();
-    page.innerHTML = `<div class="dhero" style="background-image:url('${esc(meta.backdrop || meta.poster || '')}')"><button class="dbback" id="dback">←</button>
-      <div class="dinfo"><span class="tag">${esc(isCS ? 'CloudStream · ' + prov : isHK ? 'Hikari · ' + prov : meta.src || 'Stremio')}</span>
-      <h1>${esc(meta.name)}</h1>
-      <div class="dmeta">${[meta.year || meta.releaseInfo, meta.type === 'movie' ? 'Movie' : 'TV Series', meta.runtime, tinfo && tinfo.rating ? 'TMDB ' + Number(tinfo.rating).toFixed(1) : null, meta.imdbRating && '★ ' + meta.imdbRating].filter(Boolean).join(' &nbsp;·&nbsp; ')} ${(meta.genres || []).map(g => `<span class="tag">${esc(g)}</span>`).join('')}</div>
-      ${factsLine}
-      ${facts && facts.tagline ? `<p class="dtag">${esc(facts.tagline)}</p>` : ''}
-      <p class="d">${esc(meta.description || meta.overview || '')}</p>
-      <div class="drow"><button class="btn" id="watch">▶ ${isSeries ? 'Play S1 E1' : 'Find streams'}</button>${trailer ? `<button class="btn ghost" id="trailer">🎬 Trailer</button>` : ''}</div></div></div>
-      <div class="dbody">${isSeries ? `<div class="eprow"><input class="in" id="epq" placeholder="Find episode by number or name…"><button class="btn ghost" id="epsort">Sort ↓</button></div><div class="eps epgrid" id="epgrid"></div>` : ''}
-      ${shots.length ? `<h2>Screenshots</h2><div class="shotrow">${shots.map(s => `<img src="${esc(s)}" loading="lazy" alt="">`).join('')}</div>` : ''}
-      ${recs.length ? `<h2>You may also like</h2><div class="row" id="recrow">${recs.map(r => `<div class="card" tabindex="0" data-rid="${r.id}" data-rt="${esc(r.title)}" data-rp="${esc(r.poster)}"><div class="img" style="background-image:url('${esc(r.poster)}')"></div><p>${esc(r.title)}</p><small>${esc(r.year || '')}${r.rating ? ' · TMDB ' + Number(r.rating).toFixed(1) : ''}</small></div>`).join('')}</div>` : ''}
-      ${cast.length ? `<h2>Cast &amp; Crew</h2><div class="castrow">${cast.map(c => `<div class="castcard"><div class="cp" style="background-image:url('${esc(c.photo || '')}')"></div><b>${esc(c.name)}</b><small>${esc(c.character || '')}</small></div>`).join('')}</div>` : ''}
-      ${studios.length ? `<h2>Production studios</h2><div class="studios">${studios.map(s => s.logo ? `<img src="${esc(s.logo)}" title="${esc(s.name)}" alt="">` : `<span class="tag">${esc(s.name)}</span>`).join('')}</div>` : ''}</div>`;
+    if (!videos.length && trailer) videos = [{ key: trailer.key, name: trailer.name || 'Trailer', type: 'Trailer', url: trailer.url, thumb: trailer.key ? 'https://i.ytimg.com/vi/' + trailer.key + '/hqdefault.jpg' : '' }];
+    const IC = (d, extra) => `<svg viewBox="0 0 24 24" ${extra || ''}>${d}</svg>`;
+    const ICON = { play: IC('<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/>'), back: IC('<path d="M19 12H5M12 19l-7-7 7-7"/>'), l: IC('<path d="M15 6l-6 6 6 6"/>'), r: IC('<path d="M9 6l6 6-6 6"/>'),
+      film: IC('<circle cx="12" cy="12" r="10"/><path d="M10 8l6 4-6 4z" fill="currentColor"/>'), markOff: IC('<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/><path d="M12 7v6M9 10h6"/>'), markOn: IC('<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>') };
+    const LSg = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+    const favObj = { id: m.id, type: m.type, name: meta.name || m.name, poster: meta.poster || m.poster, base: m.base, src: m.src, tmdb: m.tmdb };
+    const isFav = () => LSg('lumen:fav', []).some(x => x.id === m.id);
+    const fmtDate = (d) => { try { return new Date(d).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); } catch { return ''; } };
+    const badge = (cls, label, val) => `<span class="dx-badge ${cls}"><i>${label}</i>${esc(val)}</span>`;
+    const metaBits = [meta.year || meta.releaseInfo, meta.runtime || (facts && facts.runtime ? fmtMin(facts.runtime) : ''), meta.type === 'movie' ? 'Movie' : 'Series'].filter(Boolean);
+    const shotsUse = (shots || []).slice(0, 15), moreShots = Math.max(0, shotsUse.length - 5);
+    const castCard = (c) => `<div class="dx-cast"><div class="cp" style="background-image:url('${esc(c.photo || '')}')"></div><b>${esc(c.name)}</b><small>${esc(c.character || '')}</small></div>`;
+    const logos = (list) => list.map(x => x.logo ? `<img src="${esc(x.logo)}" title="${esc(x.name)}" alt="">` : `<span>${esc(x.name)}</span>`).join('');
+    page.innerHTML = `<div class="dx" id="dx">
+      <div class="dx-bg"><i class="on" style="background-image:url('${esc(meta.backdrop || meta.poster || '')}')"></i><i></i></div>
+      <button class="dx-back" id="dback" aria-label="Back">${ICON.back}</button>
+      <section class="dx-hero">
+        <span class="dx-src">${esc(isCS ? 'CloudStream · ' + prov : isHK ? 'Hikari · ' + prov : (meta.src || 'Stremio'))}</span>
+        <h1 class="dx-title">${esc(meta.name)}</h1>
+        <div class="dx-meta">${metaBits.map(esc).join('<span class="dot">•</span>')}${facts && facts.status ? `<span class="dx-age">${esc(facts.status)}</span>` : ''}</div>
+        <div class="dx-rates">${tinfo && tinfo.rating ? badge('tmdb', 'TMDB', Number(tinfo.rating).toFixed(1)) : ''}${meta.imdbRating ? badge('imdb', 'IMDb', meta.imdbRating) : ''}${(meta.genres || []).length ? `<span class="dx-genres">${(meta.genres || []).slice(0, 4).map(esc).join(', ')}</span>` : ''}</div>
+        ${facts && facts.tagline ? `<p class="dx-tagline">“${esc(facts.tagline)}”</p>` : ''}
+        <p class="dx-desc clamp" id="ddesc">${esc(meta.description || meta.overview || '')}</p>
+        ${(meta.description || meta.overview || '').length > 190 ? '<button class="dx-more" id="dmore">Read more</button>' : ''}
+        <div class="dx-actions"><button class="dx-play" id="watch">${ICON.play}<span>${isSeries ? 'Play E1' : 'Play'}</span></button><button class="dx-ico" id="fav" title="My list"></button>${trailer ? `<button class="dx-ico" id="trailer" title="Trailer">${ICON.film}</button>` : ''}</div>
+      </section>
+      ${isSeries ? `<section class="dx-sec"><div class="dx-sechead"><h2>Season ${curSn}</h2><small>${eps.length} Episodes</small><div class="dx-tools"><input class="dx-search" id="epq" placeholder="Find episode"><button class="dx-pill" id="epsort">Sort ↓</button></div></div><div class="dx-car" id="epgrid"></div><div class="dx-arrows"><button id="eprev">${ICON.l}</button><button id="enext">${ICON.r}</button></div></section>` : ''}
+      ${cast.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Cast &amp; Crew</h2><button class="dx-link" id="castall">View All →</button></div><div class="dx-car">${cast.slice(0, 12).map(castCard).join('')}</div></section>` : ''}
+      ${videos.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Videos &amp; Trailers</h2><small>${videos.length}</small></div><div class="dx-car">${videos.map((x, i) => `<button class="dx-vid" data-v="${i}"><div class="vt" style="background-image:url('${esc(x.thumb || '')}')"><span class="tg">${esc(String(x.type || 'Video').toUpperCase())}</span><span class="pb">${ICON.play}</span></div><b>${esc(x.name || '')}</b></button>`).join('')}</div></section>` : ''}
+      ${shotsUse.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Screenshots</h2><small>${shotsUse.length}</small></div><div class="dx-mosaic n${Math.min(5, shotsUse.length)}">${shotsUse.slice(0, 5).map((x, i) => `<button class="ms" data-s="${i}" style="background-image:url('${esc(x)}')">${i === 4 && moreShots ? `<span class="more"><b>+${moreShots}</b>more</span>` : ''}</button>`).join('')}</div></section>` : ''}
+      ${recs.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>You may also like</h2></div><div class="row" id="recrow">${recs.map(r => `<div class="card" tabindex="0" data-rid="${r.id}" data-rt="${esc(r.title)}" data-rp="${esc(r.poster)}"><div class="img" style="background-image:url('${esc(r.poster)}')"></div><p>${esc(r.title)}</p><small>${esc(r.year || '')}${r.rating ? ' · TMDB ' + Number(r.rating).toFixed(1) : ''}</small></div>`).join('')}</div></section>` : ''}
+      ${networks.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Networks</h2></div><div class="dx-logos">${logos(networks)}</div></section>` : ''}
+      ${studios.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Production studios</h2></div><div class="dx-logos">${logos(studios)}</div></section>` : ''}
+      <div style="height:70px"></div></div>`;
+    const dx = $('#dx');
     $('#dback').onclick = () => { tab = 'home'; views.home(); };
+    const favBtn = $('#fav'), paintFav = () => { favBtn.innerHTML = isFav() ? ICON.markOn : ICON.markOff; favBtn.classList.toggle('on', isFav()); };
+    paintFav();
+    favBtn.onclick = () => { let f = LSg('lumen:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [favObj, ...f]; localStorage.setItem('lumen:fav', JSON.stringify(f)); paintFav(); toast(isFav() ? 'Added to My list' : 'Removed from My list'); };
     if (trailer) $('#trailer').onclick = () => api('open:external', trailer.url);
+    const dm = $('#dmore'); if (dm) dm.onclick = () => { const d = $('#ddesc'); const open = d.classList.toggle('clamp'); dm.textContent = open ? 'Read more' : 'Show less'; };
+    page.querySelectorAll('[data-v]').forEach(b => b.onclick = () => api('open:external', videos[+b.dataset.v].url));
+    const modal = $('#modal');
+    const lightbox = (list, start) => { let i = start; modal.hidden = false; const draw = () => { modal.innerHTML = `<div class="dx-lb"><button class="dx-ico x" id="lbx">✕</button><button class="dx-ico n p" id="lbp">${ICON.l}</button><img src="${esc(list[i])}" alt=""><button class="dx-ico n nx" id="lbn">${ICON.r}</button><span class="c">${i + 1} / ${list.length}</span></div>`;
+      $('#lbx').onclick = () => modal.hidden = true; $('#lbp').onclick = (e) => { e.stopPropagation(); i = (i - 1 + list.length) % list.length; draw(); }; $('#lbn').onclick = (e) => { e.stopPropagation(); i = (i + 1) % list.length; draw(); }; };
+      modal.onclick = (e) => { if (e.target === modal || e.target.classList.contains('dx-lb')) modal.hidden = true; }; draw(); };
+    page.querySelectorAll('[data-s]').forEach(b => b.onclick = () => lightbox(shotsUse, +b.dataset.s));
+    const ca = $('#castall'); if (ca) ca.onclick = () => { modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
+      modal.innerHTML = `<div class="sheet" style="width:min(1100px,94vw)"><div class="flex"><h1 class="sp" style="margin:0">Cast &amp; Crew</h1><button class="btn sm ghost" id="cx">✕ Close</button></div><div class="dx-castgrid">${cast.map(castCard).join('')}</div></div>`; $('#cx').onclick = () => modal.hidden = true; };
     const recRow = $('#recrow');
     if (recRow) recRow.querySelectorAll('.card').forEach(c => { const go = () => openDetail({ id: +c.dataset.rid, type: meta.type === 'movie' ? 'movie' : 'series', name: c.dataset.rt, poster: c.dataset.rp, src: 'tmdb:rec' }); c.onclick = go; c.onkeydown = (e) => { if (e.key === 'Enter') go(); }; });
-    // Backdrop slideshow: cycle TMDB backdrops every 3s (preloaded so it flips fast).
-    const heroEl = $('.dhero');
-    const slidesAll = [meta.backdrop, ...slides].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).slice(0, 8);
-    if (heroEl && slidesAll.length > 1) {
-      let si = 0;
+    // Backdrop: cross-fading slideshow, and the backdrop blurs/dims as you scroll (like the reference).
+    v.onscroll = () => { const d = $('#dx'); if (d) d.style.setProperty('--s', Math.min(1, v.scrollTop / 460)); };
+    const layers = dx.querySelectorAll('.dx-bg i'), slidesAll = [meta.backdrop, ...slides].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).slice(0, 8);
+    if (slidesAll.length > 1) {
       slidesAll.forEach(u => { const im = new Image(); im.src = u; });
+      let si = 0, top = 0;
       window.__dslide = setInterval(() => {
-        if (tab !== 'detail' || !document.body.contains(heroEl)) { try { clearInterval(window.__dslide); } catch {} window.__dslide = null; return; }
-        si = (si + 1) % slidesAll.length;
-        heroEl.style.backgroundImage = `url('${slidesAll[si]}')`;
-      }, 3000);
+        if (tab !== 'detail' || !document.body.contains(dx)) { try { clearInterval(window.__dslide); } catch {} window.__dslide = null; return; }
+        si = (si + 1) % slidesAll.length; const nxt = layers[1 - top];
+        nxt.style.backgroundImage = `url('${slidesAll[si]}')`; nxt.classList.add('on'); layers[top].classList.remove('on'); top = 1 - top;
+      }, 7000);
     }
     const renderEps = (list) => {
-      $('#epgrid').innerHTML = list.map((e, i) => `<button class="epcard" data-i="${eps.indexOf(e)}"><div class="epimg">${stillFor(e, eps.indexOf(e)) ? `<img src="${esc(stillFor(e, eps.indexOf(e)))}" loading="lazy" alt="">` : ''}<span class="epnum">${eps.indexOf(e) + 1}</span></div><div class="ept"><b>${esc((e.title || '').split('·')[0].trim() || ('Episode ' + (eps.indexOf(e) + 1)))}</b><span>${esc(e.title || '')}</span></div></button>`).join('');
-      $('#epgrid').querySelectorAll('.epcard').forEach(b => b.onclick = () => openServers(meta, eps, +b.dataset.i));
+      const car = $('#epgrid');
+      car.innerHTML = list.map((e) => {
+        const i = eps.indexOf(e), st = stills[i + 1] || stills['s' + curSn + 'e' + (i + 1)] || {}, img = stillFor(e, i);
+        const parts = String(e.title || '').split('·'), title = (parts.length > 1 ? parts.slice(1).join('·') : parts[0]).trim() || ('Episode ' + (i + 1));
+        const date = st.air || st.air_date || st.date || st.release || '', rt = st.runtime ? 'Runtime: ' + st.runtime + 'm' : '', rate = st.rating || st.vote_average || st.vote;
+        return `<button class="dx-ep" data-i="${i}" style="background-image:url('${esc(img)}')">${rate ? `<span class="rt">★ ${Number(rate).toFixed(1)}</span>` : ''}<div class="eb"><small>EPISODE ${i + 1}</small><b>${esc(title)}</b><span>${esc([rt, date ? fmtDate(date) : ''].filter(Boolean).join(' · '))}</span></div></button>`;
+      }).join('') || '<div class="empty">No episodes match.</div>';
+      car.querySelectorAll('.dx-ep').forEach(b => b.onclick = () => openServers(meta, eps, +b.dataset.i));
     };
     if (isSeries) {
       let desc = false, q = '';
       const applyEps = () => { let list = eps.filter(e => !q || (e.title || '').toLowerCase().includes(q) || String(eps.indexOf(e) + 1) === q); if (desc) list = [...list].reverse(); renderEps(list); };
       $('#epq').oninput = (e) => { q = e.target.value.trim().toLowerCase(); applyEps(); };
       $('#epsort').onclick = (e) => { desc = !desc; e.target.textContent = desc ? 'Sort ↑' : 'Sort ↓'; applyEps(); };
+      $('#eprev').onclick = () => $('#epgrid').scrollBy({ left: -$('#epgrid').clientWidth * 0.8, behavior: 'smooth' });
+      $('#enext').onclick = () => $('#epgrid').scrollBy({ left: $('#epgrid').clientWidth * 0.8, behavior: 'smooth' });
       applyEps();
       $('#watch').onclick = () => openServers(meta, eps, 0);
     } else {

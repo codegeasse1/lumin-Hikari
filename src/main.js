@@ -469,9 +469,11 @@ Object.assign(handlers, {
         countries: ((d.production_countries || []).map(x => x.name) || []).slice(0, 4), tagline: d.tagline || '' },
       cast: ((c.cast || []).slice(0, 18)).map(p => ({ name: p.name, character: p.character, photo: tmdbImg(p.profile_path, 'w185') })),
       studios: ((d.production_companies || []).slice(0, 6)).map(s => ({ name: s.name, logo: tmdbImg(s.logo_path, 'w185') })),
+          networks: ((d.networks || []).slice(0, 6)).map(nw => ({ name: nw.name, logo: tmdbImg(nw.logo_path, 'w185') })),
       trailer: trailer ? { key: trailer.key, name: trailer.name, url: 'https://www.youtube.com/watch?v=' + trailer.key } : null,
+          videos: (v.results || []).filter(x => x.site === 'YouTube').slice(0, 12).map(x => ({ key: x.key, name: x.name, type: x.type, url: 'https://www.youtube.com/watch?v=' + x.key, thumb: 'https://i.ytimg.com/vi/' + x.key + '/hqdefault.jpg' })),
       slides: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w1280')),
-      shots: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w780')),
+      shots: ((im.backdrops || []).slice(0, 15)).map(b => tmdbImg(b.file_path, 'w780')),
       recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
     };
   },
@@ -515,9 +517,11 @@ Object.assign(handlers, {
             countries: ((d.production_countries || []).map(x => x.name) || []).slice(0, 4), tagline: d.tagline || '' },
           cast: ((c.cast || []).slice(0, 18)).map(p => ({ name: p.name, character: p.character, photo: tmdbImg(p.profile_path, 'w185') })),
           studios: ((d.production_companies || []).slice(0, 6)).map(s => ({ name: s.name, logo: tmdbImg(s.logo_path, 'w185') })),
+          networks: ((d.networks || []).slice(0, 6)).map(nw => ({ name: nw.name, logo: tmdbImg(nw.logo_path, 'w185') })),
           trailer: trailer ? { key: trailer.key, name: trailer.name, url: 'https://www.youtube.com/watch?v=' + trailer.key } : null,
+          videos: (v.results || []).filter(x => x.site === 'YouTube').slice(0, 12).map(x => ({ key: x.key, name: x.name, type: x.type, url: 'https://www.youtube.com/watch?v=' + x.key, thumb: 'https://i.ytimg.com/vi/' + x.key + '/hqdefault.jpg' })),
           slides: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w1280')),
-          shots: ((im.backdrops || []).slice(0, 8)).map(b => tmdbImg(b.file_path, 'w780')),
+          shots: ((im.backdrops || []).slice(0, 15)).map(b => tmdbImg(b.file_path, 'w780')),
           recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
         };
       } catch (e) { logErr('meta:full TMDB path failed:', e.message); }
