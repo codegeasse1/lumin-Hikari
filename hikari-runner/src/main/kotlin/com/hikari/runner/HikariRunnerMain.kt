@@ -192,7 +192,8 @@ object HikariRunnerMain {
     }
 
     /**
-     * Copies every `cs3/*.cs3` bundled in [jarFile] into [bridgeDir] (the
+     * Copies every bundled plugin file (`cs3` dir, `.cs3` suffix) in [jarFile]
+     * into [bridgeDir] (the
      * app's CloudStream plugin folder) for the CloudStream engine, which runs
      * them natively. Files are versioned by jar size so an extension update
      * never serves a stale plugin; stale versions of the same jar's files are
