@@ -66,36 +66,103 @@ function orderedFeed() {
   return want.map(k => ({ key: k, ...PSPLIT(k) }));
 }
 
+// Kick JVM engines from the renderer so installed catalogues never wait on a
+// boot the user never triggered. Guarded: main auto-starts at launch; this only
+// covers engines that are down/failed, and never stacks concurrent boots.
+function ensureEngines() {
+  if (startingEngines) return;
+  let wantCs = false, wantHk = false;
+  try { wantCs = !S.csRunning && (S.cs3 || []).some(r => (r.plugins || []).some(p => p.installed)); } catch {}
+  try { wantHk = !S.hkRunning && (S.hikari || []).some(r => (r.plugins || []).some(p => p.installed)); } catch {}
+  if (!wantCs && !wantHk) return;
+  startingEngines = true;
+  (async () => {
+    const jobs = [];
+    if (wantCs) jobs.push(api('cs:start').then(st => { if (Array.isArray(st)) S.csProviders = st; S.csRunning = true; }).catch(e => { S.csErr = e.message; }));
+    if (wantHk) jobs.push(api('hk:start').then(st => { if (Array.isArray(st)) S.hkProviders = st; S.hkRunning = true; }).catch(e => { S.hkErr = e.message; }));
+    await Promise.all(jobs);
+    startingEngines = false;
+  })().catch(() => { startingEngines = false; });
+}
+
+// "Engine starting…" placeholder rows for installed-but-not-live providers, so
+// the user sees what is coming instead of a missing catalogue.
+function pendingEngineHtml() {
+  const out = [];
+  const liveCs = new Set((S.csProviders || []).map(p => String(p.name).toLowerCase()));
+  const liveHk = new Set((S.hkProviders || []).flatMap(p => [String(p.id).toLowerCase(), String(p.name || '').toLowerCase()]));
+  for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
+    if (!p.installed || liveCs.has(String(p.name).toLowerCase())) continue;
+    out.push({ kind: 'cs', label: 'CloudStream', name: p.name });
+  }
+  for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
+    if (!p.installed || liveHk.has(String(p.name).toLowerCase())) continue;
+    out.push({ kind: 'hk', label: 'Hikari', name: p.name });
+  }
+  if (!out.length) return '';
+  const err = esc([S.csErr, S.hkErr].filter(Boolean).join(' · ').slice(0, 220));
+  return out.map(o => `<div class="rowhead"><h2>${esc(o.name)} <span class="mute">· ${esc(o.label)}</span></h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${o.kind}">Retry</button></div><div class="empty">${startingEngines ? 'Starting engine… rows appear automatically.' : 'Engine not running yet.'}${err ? ' ' + err : ''}</div>`).join('');
+}
+
+// Upgrade the home hero to a high-quality TMDB backdrop once rows have loaded.
+async function enrichHero(item) {
+  try {
+    if (!item || document.querySelector('.feat.tmdbup')) return;
+    const type = item.type === 'movie' ? 'movie' : 'series';
+    const full = await api('meta:full', item.name, type, item.year, null, item.tmdb || null);
+    const f = document.querySelector('.feat'); if (!f || !document.body.contains(f)) return;
+    const bg = full.meta.backdrop || (full.slides || [])[0] || item.background || item.poster;
+    if (bg) f.style.backgroundImage = `url('${bg}')`;
+    if (full.meta.rating) {
+      const h1 = f.querySelector('h1');
+      if (h1 && !f.querySelector('.htag')) { const s = document.createElement('div'); s.className = 'htag'; s.innerHTML = `<span class="tag">TMDB ${Number(full.meta.rating).toFixed(1)}</span>${(full.meta.genres || []).slice(0, 3).map(esc).join(' · ')}`; h1.after(s); }
+    }
+    f.classList.add('tmdbup');
+  } catch {}
+}
+
 async function viewHome() {
   const v = $('#view');
+  v.onscroll = null;
+  try { clearInterval(homePoll); } catch {} homePoll = null;
   // Pull fresh live-engine state every time (engines finish starting in the
   // background, so "engine starting…" must clear on its own).
-  try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; } catch {}
-  try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; } catch {}
+  try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); } catch {}
+  try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); } catch {}
+  // JVM engines boot async — kick any installed-but-down engine now so its
+  // catalogue rows fill in below instead of never appearing.
+  ensureEngines();
   const provs = installedProviders();
   const sel = selProv();
   const selName = sel === 'all' ? 'All' : ((provs.find(p => PKEY(p.kind, p.id) === sel) || {}).name || 'All');
   v.innerHTML = `<div class="homebar"><h1>Discover</h1><button class="provpill" id="provpill"><span class="dot"></span>${esc(selName)} ▾</button></div><div id="rows"><div class="empty">Loading…</div></div>`;
   $('#provpill').onclick = openProvDialog;
-  const rows = $('#rows'); let html = '', hero = null;
+  const rows = $('#rows'); let html = '', hero = null, heroItem = null;
   const rowLoaders = [];
+  const rowTitles = [];
   const push = (title, items, loader) => {
     if (!(items && items.length)) return;
-    if (!hero) hero = items.find(x => x.background) || items[0];
+    if (!hero) { hero = items.find(x => x.background) || items[0]; heroItem = hero; }
     let btn = '';
-    if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); btn = ` <button class="btn sm ghost" data-showall="${idx}">Show all</button>`; }
-    html += `<h2>${title}${btn}</h2><div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows);
+    if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(title.replace(/<[^>]*>/g, '')); btn = `<button class="btn sm ghost" data-showall="${idx}">Show all</button>`; }
+    html += `<div class="rowhead"><h2>${title}</h2><span class="sp"></span>${btn}</div><div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows);
   };
-  const bindShowAll = (root) => root.querySelectorAll('[data-showall]').forEach(b => b.onclick = () => openShowAll(b.closest('h2').textContent.replace('Show all', '').trim(), rowLoaders[+b.dataset.showall]));
-  // Full-grid overlay with unlimited pagination for any row.
+  const bindShowAll = (root) => root.querySelectorAll('[data-showall]').forEach(b => b.onclick = () => openShowAll(rowTitles[+b.dataset.showall] || 'All', rowLoaders[+b.dataset.showall]));
+  // Full-page catalogue browser with unlimited pagination (a real screen with a
+  // back button — never an overlay, so picking a title just works).
   async function openShowAll(title, loader) {
     if (!loader) return;
-    const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
-    modal.innerHTML = `<div class="sheet" style="width:min(1100px,94vw)"><div class="flex"><h1 style="font-size:22px" class="sp">${esc(title)}</h1><button class="btn sm ghost" id="saclose">✕ Close</button></div><div class="grid" id="sagrid"></div><div class="empty" id="saload">Loading…</div></div>`;
-    $('#saclose').onclick = () => modal.hidden = true;
+    if (tab !== 'showall') viewBackShow = tab;
+    tab = 'showall';
+    try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
+    try { $('#modal').hidden = true; } catch {}
+    document.querySelectorAll('#nav button').forEach(b => b.classList.remove('on'));
+    const v = $('#view'); v.scrollTop = 0; v.onscroll = null;
+    v.innerHTML = `<button class="dx-back" id="sallback" aria-label="Back">←</button><div class="shpage"><div class="shhead"><h1>${esc(title)}</h1></div><div class="grid" id="sagrid"></div><div class="empty" id="saload">Loading…</div></div>`;
+    $('#sallback').onclick = () => go(viewBackShow === 'showall' ? 'home' : (viewBackShow || 'home'));
     const grid = $('#sagrid'), seen = new Set(); let page = 0, loading = false, done = false;
     const more = async () => {
-      if (loading || done || modal.hidden || !document.body.contains(grid)) return; loading = true; page++;
+      if (loading || done || tab !== 'showall' || !document.body.contains(grid)) return; loading = true; page++;
       try {
         const items = (await loader(page)) || [];
         const fresh = items.filter(x => { const k = (x.tmdb ? 't' + x.tmdb : (x.src || '') + '|' + x.id); if (seen.has(k)) return false; seen.add(k); return true; });
@@ -104,7 +171,7 @@ async function viewHome() {
       } catch (e) { done = true; $('#saload').textContent = e.message; }
       loading = false;
     };
-    modal.querySelector('.sheet').onscroll = (e) => { const el = e.target; if (el.scrollHeight - el.scrollTop - el.clientHeight < 900) more(); };
+    v.onscroll = () => { if (v.scrollHeight - v.scrollTop - v.clientHeight < 900) more(); };
     await more(); await more();
   }
   const showHero = () => {
@@ -128,6 +195,7 @@ async function viewHome() {
       try { const items = await stLoader(a, c)(1); if (!items.length) continue;
         push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, items, stLoader(a, c)); showHero(); } catch {}
     }
+    html += pendingEngineHtml(); rows.innerHTML = html; bindShowAll(rows);
     for (const f of orderedFeed()) {
       try {
         if (f.kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === f.id); if (!p || !p.hasMainPage || !(p.mainPage || []).length) continue;
@@ -168,7 +236,7 @@ async function viewHome() {
           if (tab !== 'home') return;
         }
       } else {
-        rows.innerHTML = '<div class="empty">Extension installed, but the CloudStream engine has not loaded it yet — open Extensions and check the engine status, then come back.</div>';
+        rows.innerHTML = `<div class="empty">CloudStream engine is ${startingEngines ? 'starting — rows appear automatically' : 'not running yet'}.${esc(S.csErr ? ' ' + S.csErr : '')}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Start engine &amp; retry</button></div>`;
       }
     } else if (kind === 'hk') {
       const live = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
@@ -178,14 +246,32 @@ async function viewHome() {
           if (tab !== 'home') return;
         }
       } else {
-        rows.innerHTML = '<div class="empty">Extension installed, but the Hikari engine has not loaded it yet — open Extensions and check the engine status, then come back.</div>';
+        rows.innerHTML = `<div class="empty">Hikari engine is ${startingEngines ? 'starting — rows appear automatically' : 'not running yet'}.${esc(S.hkErr ? ' ' + S.hkErr : '')}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Start engine &amp; retry</button></div>`;
       }
     } else {
       rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
     }
   }
   showHero();
+  if (heroItem) enrichHero(heroItem);
+  rows.querySelectorAll('[data-retryeng]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; ensureEngines(); toast('Engine starting…'); }));
   if (!html) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
+  // Engines boot async (JVM cold start) — re-check while on home and fill in
+  // catalogue rows the moment they go live, preserving scroll position.
+  const sig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), !!S.csRunning, !!S.hkRunning]);
+  let last = sig();
+  try { clearInterval(homePoll); } catch {}
+  homePoll = setInterval(async () => {
+    if (tab !== 'home') { try { clearInterval(homePoll); } catch {} homePoll = null; return; }
+    try {
+      const a = await api('cs:status').catch(() => null), b = await api('hk:status').catch(() => null);
+      if (a && a.providers) S.csProviders = a.providers;
+      if (b && b.providers) S.hkProviders = b.providers;
+      if (a) S.csRunning = !!a.running;
+      if (b) S.hkRunning = !!b.running;
+    } catch {}
+    if (sig() !== last) { last = sig(); const st = $('#view') ? $('#view').scrollTop : 0; try { await views.home(); } catch {} const nv = $('#view'); if (nv) nv.scrollTop = st; }
+  }, 4000);
 }
 
 // ---------- provider dialogs ----------
@@ -254,10 +340,15 @@ const runSearch = guard(async (q) => {
 });
 
 // ---------- detail (FULL page, scrollable) & servers (FULL page, backdrop + chips) ----------
-let viewBack = null; // where ← returns to
+let viewBack = null; // where detail ← returns to
+let viewBackShow = 'home'; // where show-all ← returns to
+let homePoll = null; // engine-liveness poller while on home
+let startingEngines = false;
 const engineOf = (s) => s.engine || (/hikari/i.test(s.source || '') ? 'hikari' : /nuvio/i.test(s.source || '') ? 'nuvio' : /cloudstream/i.test(s.source || '') ? 'cloudstream' : 'stremio');
 
 async function openDetail(m) {
+  try { $('#modal').hidden = true; } catch {}
+  if (tab !== 'detail' && tab !== 'servers' && tab !== 'showall') viewBack = tab;
   tab = 'detail';
   try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === 'home'));
@@ -373,7 +464,7 @@ async function openDetail(m) {
       ${studios.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Production studios</h2></div><div class="dx-logos">${logos(studios)}</div></section>` : ''}
       <div style="height:70px"></div></div>`;
     const dx = $('#dx');
-    $('#dback').onclick = () => { tab = 'home'; views.home(); };
+    $('#dback').onclick = () => go(viewBack && viewBack !== 'detail' ? viewBack : 'home');
     const favBtn = $('#fav'), paintFav = () => { favBtn.innerHTML = isFav() ? ICON.markOn : ICON.markOff; favBtn.classList.toggle('on', isFav()); };
     paintFav();
     favBtn.onclick = () => { let f = LSg('lumen:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [favObj, ...f]; localStorage.setItem('lumen:fav', JSON.stringify(f)); paintFav(); toast(isFav() ? 'Added to My list' : 'Removed from My list'); };
@@ -399,7 +490,7 @@ async function openDetail(m) {
         if (tab !== 'detail' || !document.body.contains(dx)) { try { clearInterval(window.__dslide); } catch {} window.__dslide = null; return; }
         si = (si + 1) % slidesAll.length; const nxt = layers[1 - top];
         nxt.style.backgroundImage = `url('${slidesAll[si]}')`; nxt.classList.add('on'); layers[top].classList.remove('on'); top = 1 - top;
-      }, 7000);
+      }, 3000);
     }
     const renderEps = (list) => {
       const car = $('#epgrid');
@@ -458,14 +549,15 @@ async function collectServers(meta, id, onOne) {
 
 // Full-window servers screen: fullscreen TMDB backdrop, chips on top, list below.
 async function openServers(meta, eps, epIdx) {
+  try { $('#modal').hidden = true; } catch {}
   tab = 'servers';
   try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
   document.querySelectorAll('#nav button').forEach(b => b.classList.remove('on'));
-  const v = $('#view'); v.scrollTop = 0;
+  const v = $('#view'); v.scrollTop = 0; v.onscroll = null;
   const ep = eps[Math.max(0, Math.min(epIdx || 0, eps.length - 1))] || { id: null, title: meta.name };
   const epTitle = ep.title || meta.name;
   const curEp = eps.indexOf(ep);
-  const bg = meta.backdrop || meta.poster || '';
+  let bg = meta.backdrop || meta.poster || '';
   let filter = 'all';
   let servers = [];
   let done = false;
@@ -489,6 +581,13 @@ async function openServers(meta, eps, epIdx) {
   // Keep the origin id so ← can rebuild detail.
   meta.__mid = meta.__mid || meta.id;
   render();
+  // Prefer a high-quality TMDB backdrop when the provider art is missing.
+  if (!meta.backdrop) {
+    api('meta:full', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year).then(full => {
+      const hi = full && (full.meta.backdrop || (full.slides || [])[0]);
+      if (hi && tab === 'servers') { bg = hi; const el = document.querySelector('.srvbg'); if (el) el.style.backgroundImage = `url('${hi}')`; }
+    }).catch(() => {});
+  }
   servers = await collectServers(meta, ep.id, (live) => { servers = live; if (tab === 'servers') render(); });
   done = true; if (tab === 'servers') render();
   // Expose the finished list to the player drawer even if the user already pressed play.
@@ -524,16 +623,44 @@ function ploadShow(bg, title, sub) {
   $('#pltitle').textContent = ploadTitle || ''; $('#plsub').textContent = sub || 'Loading…';
 }
 function ploadHide() { $('#pload').hidden = true; }
+const srtToVtt = (txt) => 'WEBVTT\n\n' + String(txt || '').replace(/\r/g, '').replace(/(\d+:\d+:\d+),(\d+)/g, '$1.$2');
+// Minimal ASS/SSA dialogue → VTT (keeps server anime subtitles usable in <track>).
+const assToVtt = (txt) => {
+  const lines = String(txt || '').split('\n');
+  const out = ['WEBVTT', ''];
+  const fmt = (t) => { const m = String(t).trim().match(/(\d+):(\d\d):(\d\d)[.:](\d\d)/); if (!m) return null;
+    return `${m[1].padStart(2, '0')}:${m[2]}:${m[3]}.${m[4]}${m[4].length === 2 ? '0' : ''}`.slice(0, 12); };
+  let n = 0;
+  for (const ln of lines) {
+    if (!/^Dialogue:/i.test(ln)) continue;
+    const parts = ln.split(',');
+    if (parts.length < 10) continue;
+    const a = fmt(parts[1]), b = fmt(parts[2]);
+    if (!a || !b) continue;
+    const text = parts.slice(9).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/g, '\n').trim();
+    if (!text) continue;
+    out.push(String(++n), `${a} --> ${b}`, text, '');
+  }
+  return out.join('\n') || 'WEBVTT\n';
+};
 async function setupSubs(s) {
   const sel = $('#psub'); sel.innerHTML = '<option value="-1">Subtitles off</option>';
   vid.querySelectorAll('track').forEach(t => t.remove());
   const subs = s.subtitles || [];
+  // Server subtitle files often require the stream headers (Referer/UA) —
+  // send them, otherwise the fetch 403s and no tracks appear.
+  const headers = { ...(s.headers || {}) };
   for (let i = 0; i < subs.length; i++) {
     const t = subs[i]; let url = t.url; if (!url) continue;
-    // <track> only renders WebVTT — convert server .srt files on the fly.
-    if (/\.srt(\?|$)/i.test(url)) {
-      try { const txt = await (await fetch(url)).text();
-        const vtt = /^WEBVTT/.test(txt) ? txt : 'WEBVTT\n\n' + txt.replace(/\r/g, '').replace(/(\d+:\d+:\d+),(\d+)/g, '$1.$2');
+    // <track> only renders WebVTT — convert server subtitle formats on the fly.
+    const hdrs = { ...headers, ...(t.headers || {}) };
+    if (/\.(ass|ssa)(\?|$)/i.test(url)) {
+      try { const txt = await (await fetch(url, { headers: hdrs })).text();
+        url = URL.createObjectURL(new Blob([assToVtt(txt)], { type: 'text/vtt' }));
+      } catch {}
+    } else {
+      try { const txt = await (await fetch(url, { headers: hdrs })).text();
+        const vtt = /^WEBVTT/.test(txt) ? txt : srtToVtt(txt);
         url = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
       } catch {}
     }
@@ -543,6 +670,7 @@ async function setupSubs(s) {
   }
   const tracks = [...vid.textTracks];
   if (tracks.length && !tracks.some(t => t.mode === 'showing')) { tracks[0].mode = 'showing'; sel.value = '0'; }
+  try { refreshSubSelect(); } catch {}
 }
 // Rebuild the subtitle picker from the tracks actually on the video (server
 // tracks, external file, and HLS-manifest tracks all arrive as textTracks).
@@ -636,9 +764,42 @@ function refreshPlayerDrawer() {
   const k = dr.dataset.k; dr.hidden = true;
   if (k === 'Servers') window.openPlayerServers(); else if (k === 'Episodes') window.openPlayerEpisodes();
 }
+const qChips = (s) => {
+  const t = `${s.title || ''} ${s.name || ''}`;
+  const out = [];
+  const q = t.match(/(\d{3,4})p/i); if (q) out.push(q[1] + 'p');
+  else if (/4K|UHD/i.test(t)) out.push('4K');
+  if (/DV|Dolby.?Vision/i.test(t)) out.push('DV'); else if (/HDR/i.test(t)) out.push('HDR');
+  if (/H\.?265|x265|HEVC/i.test(t)) out.push('HEVC');
+  const sz = t.match(/(\d+(?:\.\d+)?\s?(?:GB|MB))/i); if (sz) out.push(sz[1].replace(/\s+/g, ''));
+  if (s.infoHash) out.push('P2P');
+  return [...new Set(out)];
+};
 window.openPlayerServers = () => {
   const c = window.__playerCtx; if (!c || !c.servers || !c.servers.length) return toast('Servers still loading…');
-  playerDrawer('Servers', c.servers.map((s, i) => `${i === c.sidx ? '▶ ' : ''}${engineOf(s)} · ${s.source || ''} · ${(s.title || s.name || '').slice(0, 60)}`), (i) => playFromList(c.servers, i, c.title, c.meta, c.eps, c.epIdx));
+  const dr = $('#drawer');
+  if (!dr.hidden && dr.dataset.k === 'Servers') { dr.hidden = true; return; }
+  dr.dataset.k = 'Servers'; dr.hidden = false;
+  const order = [['nuvio', 'Nuvio'], ['hikari', 'Hikari'], ['cloudstream', 'CloudStream'], ['stremio', 'Stremio']];
+  const draw = (f) => {
+    const q = (f || '').trim().toLowerCase();
+    dr.innerHTML = `<div class="flex"><h3 class="sp">Servers · ${c.servers.length}</h3><button class="btn sm ghost" id="drclose">✕</button></div>`
+      + `<input class="in" id="drq" placeholder="Filter servers…" value="${esc(f || '')}">`
+      + order.map(([k, label]) => {
+        const rows = c.servers.map((s, i) => ({ s, i })).filter(({ s }) => engineOf(s) === k)
+          .filter(({ s }) => !q || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(q));
+        if (!rows.length) return '';
+        return `<div class="drg"><b>${label}</b><span class="tag">${rows.length}</span></div>` + rows.map(({ s, i }) => {
+          const chips = qChips(s).map(x => `<span class="tag">${esc(x)}</span>`).join('');
+          const sub = (s.title || s.name || s.url || s.infoHash || '').trim();
+          return `<button class="drow${i === c.sidx ? ' cur' : ''}" data-gi="${i}"><span class="dt">${i === c.sidx ? '▶ ' : ''}${esc(s.source || label)}<br><small>${esc(sub)}</small></span><span class="dc">${chips}</span></button>`;
+        }).join('');
+      }).join('');
+    $('#drclose').onclick = () => dr.hidden = true;
+    const fq = $('#drq'); if (fq) fq.oninput = () => { const val = fq.value; let pos = 0; try { pos = fq.selectionStart; } catch {} draw(val); const nq = $('#drq'); if (nq) { nq.focus(); try { nq.setSelectionRange(pos, pos); } catch {} } };
+    dr.querySelectorAll('[data-gi]').forEach(b => b.onclick = () => { dr.hidden = true; playFromList(c.servers, +b.dataset.gi, c.title, c.meta, c.eps, c.epIdx); });
+  };
+  draw('');
 };
 window.openPlayerEpisodes = () => {
   const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return toast('This plays a single movie.');
@@ -802,6 +963,6 @@ async function viewSettings() {
 }
 
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
-const go = guard(async (t) => { try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
+const go = guard(async (t) => { try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => go(b.dataset.tab));
 go('home');

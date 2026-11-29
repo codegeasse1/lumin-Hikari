@@ -31,11 +31,14 @@ views.home = async () => {
   await origHome(); if (tab !== 'home') return;
   const v = $('#view'); if (!v || !v.querySelector('.homebar')) return; // view was replaced — never inject home blocks elsewhere
   const cw = LS.get('lumen:cw', []), fav = LS.get('lumen:fav', []);
-  const sect = (t, items, prog) => items.length ? `<h2>${t}</h2><div class="row">${items.map(x => { const m = x.meta || x; return card(m).replace('</small>', (prog && x.ep ? esc(x.ep) : '') + '</small>').replace('</div><p>', `${prog ? `<div style="position:relative;top:-6px;height:4px;background:#fff3;border-radius:4px"><div style="width:${Math.round(x.pct * 100)}%;height:100%;background:var(--acc);border-radius:4px"></div></div>` : ''}</div><p>`); }).join('')}</div>` : '';
-  const pre = document.createElement('div'); pre.id = 'cwblock'; pre.innerHTML = sect('Continue watching', cw, true) + sect('My list', fav, false);
+  const sect = (t, items, prog, key) => items.length ? `<div class="rowhead"><h2>${t}</h2><span class="sp"></span>${key === 'cw' ? '<button class="btn sm ghost" id="cwclear">Clear</button>' : ''}</div><div class="row cwrow">${items.map(x => { const m = x.meta || x; const c = card(m).replace('</small>', (prog && x.ep ? esc(x.ep) : '') + '</small>').replace('</div><p>', `${prog ? `<div style="position:relative;top:-6px;height:4px;background:#fff3;border-radius:4px"><div style="width:${Math.round(x.pct * 100)}%;height:100%;background:var(--acc);border-radius:4px"></div></div>` : ''}</div><p>`); return key === 'cw' ? `<div class="cwcard" data-cwk="${esc((m.src || '') + '|' + m.id)}">${c}<button class="cwx" data-cwk="${esc((m.src || '') + '|' + m.id)}" title="Remove">✕</button></div>` : c; }).join('')}</div>` : '';
+  const pre = document.createElement('div'); pre.id = 'cwblock'; pre.innerHTML = sect('Continue watching', cw, true, 'cw') + sect('My list', fav, false, 'fav');
   if (!pre.innerHTML) return;
   const feat = v.querySelector('.feat');
   if (feat && feat.nextSibling) v.insertBefore(pre, feat.nextSibling); else v.insertBefore(pre, v.children[1]); bindCards(pre);
+  const cc = pre.querySelector('#cwclear');
+  if (cc) cc.onclick = () => { LS.set('lumen:cw', []); const h = pre.querySelector('.rowhead'), r = h ? h.nextElementSibling : null; if (h) h.remove(); if (r && r.classList.contains('cwrow')) r.remove(); toast('Continue watching cleared'); };
+  pre.querySelectorAll('.cwx').forEach(x => x.onclick = (e) => { e.stopPropagation(); const k = x.dataset.cwk; LS.set('lumen:cw', LS.get('lumen:cw', []).filter(y => ((y.meta || {}).src || '') + '|' + ((y.meta || {}).id) !== k)); const cardEl = x.closest('.cwcard'); if (cardEl) cardEl.remove(); const row = pre.querySelector('.cwrow'); if (row && !row.querySelector('.cwcard')) { const h = pre.querySelector('.rowhead'); if (h) h.remove(); row.remove(); } });
 };
 
 const origDetail = openDetail;

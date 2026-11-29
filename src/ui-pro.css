@@ -138,3 +138,56 @@ h2{font-size:19px;font-weight:700;letter-spacing:-.02em;margin:30px 0 14px}
 #pui button,#pui select{background:#ffffff1c;border:1px solid #ffffff22;border-radius:12px;padding:8px 14px;backdrop-filter:blur(10px);font-weight:600;transition:.2s}
 #pui button:hover,#pui select:hover{background:#ffffff32}
 .pbot{padding:0 28px 22px}#seek{height:6px;border-radius:6px}.ptop{padding:20px 26px;font-size:16px}
+
+/* ============ Lumen fixes batch (engines, detail compact, servers, rows) ============ */
+/* Back button must sit above the hero art (the generic .dx rule outranks .dx-back). */
+.dx .dx-back{z-index:6}
+/* Compact, fit detail screen */
+.dx-hero{min-height:min(64vh,560px);padding:96px 40px 26px;max-width:900px}
+.dx-title{font-size:clamp(30px,4vw,58px);margin:0 0 12px}
+.dx-meta{font-size:16px;gap:10px}
+.dx-rates{margin:12px 0 10px}.dx-badge{font-size:19px}
+.dx-genres{font-size:15px}
+.dx-tagline{font-size:14px}
+.dx-desc{font-size:15px;line-height:1.55;max-width:700px}
+.dx-more{font-size:14px}
+.dx-actions{margin-top:16px}
+.dx-play{flex:0 1 420px;min-width:200px;height:56px;font-size:18px;border-radius:15px}
+.dx-ico{width:56px;height:56px;border-radius:15px}
+.dx-sec{padding:4px 40px 6px;margin-top:18px}
+.dx-sechead{margin-bottom:12px}.dx-sechead h2{font-size:22px}
+.dx-ep{width:clamp(250px,25vw,360px);height:clamp(170px,17vw,240px);border-radius:18px}
+.dx-ep .eb{padding:16px 18px}.dx-ep .eb b{font-size:20px}
+.dx-cast{width:140px}.dx-cast .cp{width:140px;height:196px;border-radius:16px}
+.dx-cast b{font-size:14px;margin-top:9px}
+.dx-vid{width:300px}.dx-vid .vt{height:170px;border-radius:16px}
+.dx-mosaic{grid-template-rows:180px 180px}
+.dx-mosaic.n1,.dx-mosaic.n2{grid-template-rows:300px}.dx-mosaic.n3{grid-template-rows:150px 150px}
+.dx-logos img,.dx-logos span{height:52px;padding:9px 15px;border-radius:12px}
+/* Row headers: title left, Show-all pinned right */
+.rowhead{display:flex;align-items:center;gap:12px;margin:26px 0 12px}
+.rowhead h2{margin:0}
+.rowhead .sp{flex:1}
+/* Show-all full page */
+.shpage{max-width:1400px}
+.shpage .shhead h1{margin:70px 0 18px}
+/* Wide grouped server drawer */
+#drawer{width:min(560px,92vw);padding:104px 20px 20px}
+.drg{display:flex;align-items:center;gap:10px;margin:16px 2px 8px;font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute)}
+.drow{display:flex;gap:10px;align-items:center;width:100%;text-align:left;margin-bottom:8px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;color:var(--text);cursor:pointer;font-size:13px}
+.drow:hover{border-color:var(--acc2)}
+.drow.cur{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.drow .dt{flex:1;min-width:0;line-height:1.45;word-break:break-word}
+.drow .dt small{color:var(--mute);font-size:12px}
+.drow .dc{display:flex;gap:6px;flex:none;flex-wrap:wrap;justify-content:flex-end;max-width:40%}
+#drq{margin:4px 0 6px}
+/* Continue watching management */
+.cwcard{position:relative;flex:none}
+.cwx{position:absolute;top:6px;right:6px;width:26px;height:26px;border-radius:50%;background:#000c;border:1px solid #fff3;color:#fff;font-size:12px;cursor:pointer;opacity:0;transition:.15s;z-index:2;display:grid;place-items:center;padding:0}
+.cwcard:hover .cwx{opacity:1}
+.cwx:hover{background:#dc2626;border-color:#f87171}
+/* Server page: true full-bleed like the detail page */
+.srvpage{margin:calc(var(--vpt) * -1) calc(var(--vpx) * -1) calc(var(--vpb) * -1);border-radius:0;border:0;min-height:100vh}
+.srvbg{background-size:cover}
+/* Hero TMDB upgrade tag */
+.htag{display:flex;gap:10px;align-items:center;margin-top:10px;color:#d9dcec;font-size:14px;font-weight:600}
