@@ -9,6 +9,7 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -122,6 +123,29 @@ jobs:
           if ($LASTEXITCODE -eq 0) { Write-Host 'nothing to exfiltrate'; exit 0 }
           git commit -m "build log"
           git push origin ci-logs --force
+          exit 0
+      - name: Report engine error to check output
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $err = "no hikari log found"
+          if (Test-Path hikari-runner/hikari-build.log) {
+            $lines = Get-Content hikari-runner/hikari-build.log
+            $pick = @($lines | Select-String -Pattern "^(e: |error:|FAILED|Execution failed|> Task .* FAILED)" | Select-Object -ExpandProperty Line)
+            $tail = @($lines | Select-Object -Last 40)
+            $err = (($pick + @("---tail---") + $tail) -join "`n")
+            if ($err.Length -gt 60000) { $err = $err.Substring($err.Length - 60000) }
+          }
+          $body = @{ output = @{ title = "hikari engine build failed"; summary = "gradle error"; text = "``````n$err`n``````" } } | ConvertTo-Json -Depth 5
+          try {
+            $jobs = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" } "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs"
+            $mine = @($jobs.jobs | Where-Object { $_.name -eq "build-windows" })[0]
+            if ($mine) {
+              Invoke-RestMethod -Method Patch -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" } -ContentType "application/json" -Body $body "https://api.github.com/repos/$env:GITHUB_REPOSITORY/check-runs/$($mine.id)" | Out-Null
+            }
+          } catch { Write-Host "report failed: $_" }
+          exit 0
       - name: List dist
         if: always()
         run: Get-ChildItem -Recurse dist | Select-Object FullName, Length
