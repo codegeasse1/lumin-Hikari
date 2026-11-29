@@ -45,6 +45,7 @@ object HikariRunnerMain {
         val raw = System.out
         System.setOut(System.err)
         out = BufferedWriter(OutputStreamWriter(raw, Charsets.UTF_8), 65536)
+        try { android.content.DesktopContext.init() } catch (_: Throwable) {}
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         val reader = BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8), 65536)
         while (true) {

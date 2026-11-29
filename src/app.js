@@ -85,23 +85,34 @@ function ensureEngines() {
   })().catch(() => { startingEngines = false; });
 }
 
-// "Engine starting…" placeholder rows for installed-but-not-live providers, so
+// Match an installed plugin name against engine load-error strings
+// ("ChikiAnimation.jar: ..." etc) so a dead extension says FAILED, never "starting".
+const normName = (s) => String(s || '').toLowerCase().replace(/\.jar$/i, '').replace(/[^a-z0-9]+/g, '');
+const hkFailFor = (pname) => {
+  const n = normName(pname);
+  if (!n) return null;
+  return (S.hkErrors || []).find(e => { const m = normName(String(e).split(':')[0]); return m && (m.includes(n) || n.includes(m)); }) || null;
+};
+
+// "Engine starting…" placeholders for installed-but-not-live providers, so
 // the user sees what is coming instead of a missing catalogue.
+// A provider the engine FAILED to load is labelled FAILED with the reason —
+// it will never become live on its own, so "starting" would be a lie.
 function pendingEngineHtml() {
   const out = [];
   const liveCs = new Set((S.csProviders || []).map(p => String(p.name).toLowerCase()));
   const liveHk = new Set((S.hkProviders || []).flatMap(p => [String(p.id).toLowerCase(), String(p.name || '').toLowerCase()]));
   for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
     if (!p.installed || liveCs.has(String(p.name).toLowerCase())) continue;
-    out.push({ kind: 'cs', label: 'CloudStream', name: p.name });
+    out.push({ kind: 'cs', label: 'CloudStream', name: p.name, fail: null });
   }
   for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
     if (!p.installed || liveHk.has(String(p.name).toLowerCase())) continue;
-    out.push({ kind: 'hk', label: 'Hikari', name: p.name });
+    out.push({ kind: 'hk', label: 'Hikari', name: p.name, fail: hkFailFor(p.name) });
   }
   if (!out.length) return '';
-  const err = esc([S.csErr, S.hkErr].filter(Boolean).join(' · ').slice(0, 220));
-  return out.map(o => `<div class="rowhead"><h2>${esc(o.name)} <span class="mute">· ${esc(o.label)}</span></h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${o.kind}">Retry</button></div><div class="empty">${startingEngines ? 'Starting engine… rows appear automatically.' : 'Engine not running yet.'}${err ? ' ' + err : ''}</div>`).join('');
+  const engErr = esc([S.csErr, S.hkErr].filter(Boolean).join(' · ').slice(0, 220));
+  return out.map(o => `<div data-pending="${o.kind}:${esc(o.name.toLowerCase())}"><div class="rowhead"><h2>${esc(o.name)} <span class="mute">· ${esc(o.label)}</span></h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${o.kind}">Retry</button></div>${o.fail ? `<div class="empty err">Failed to load: ${esc(String(o.fail).slice(0, 300))}</div>` : `<div class="empty">${startingEngines ? 'Starting engine… rows appear automatically.' : 'Engine not running yet.'}${engErr ? ' ' + engErr : ''}</div>`}</div>`).join('');
 }
 
 // Upgrade the home hero to a high-quality TMDB backdrop once rows have loaded.
@@ -128,7 +139,7 @@ async function viewHome() {
   // Pull fresh live-engine state every time (engines finish starting in the
   // background, so "engine starting…" must clear on its own).
   try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); } catch {}
-  try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); } catch {}
+  try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); if (st && st.errors) S.hkErrors = st.errors; } catch {}
   // JVM engines boot async — kick any installed-but-down engine now so its
   // catalogue rows fill in below instead of never appearing.
   ensureEngines();
@@ -187,30 +198,96 @@ async function viewHome() {
   // Stremio row loader with skip-based pages for Show-all.
   // NOTE: catalog metas carry no `type` — inject the catalog's type here,
   // otherwise detail opens with type=undefined and the meta call 404s.
-  const stLoader = (a, c) => async (page) => {
-    const extra = page > 1 ? `skip=${(page - 1) * 100}` : undefined;
-    const j = await api('stremio:catalog', a.base, c.type, c.id, extra);
+  const mapStrem = (a, c, j) => {
     const ctype = c.type === 'tv' ? 'series' : (c.type || 'movie');
     return (j.metas || []).map(m => ({ ...m, type: m.type || ctype, base: a.base, provider: a.manifest.name }));
   };
+  const stLoader = (a, c) => async (page) => {
+    const extra = page > 1 ? `skip=${(page - 1) * 100}` : undefined;
+    const j = await api('stremio:catalog', a.base, c.type, c.id, extra);
+    return mapStrem(a, c, j);
+  };
+  const stKey = (a, c) => `st:${a.base}|${c.type}|${c.id}|p1`;
+  // Live row that paints progressively and swaps when fresher data arrives
+  // (cached first, live second). pendKey clears the matching
+  // "starting/failed" placeholder; rowKey dedupes the row itself.
+  const rowKeyFor = (k) => 'rw' + String(k).replace(/[^a-z0-9]+/gi, '-').slice(0, 80);
+  const bindRetry = (root) => root.querySelectorAll('[data-retryeng]').forEach(b => b.onclick = guard(async () => {
+    b.textContent = '…';
+    try { await api(b.dataset.retryeng === 'cs' ? 'cs:reload' : 'hk:reload'); toast('Engine reloaded — rows filling in…'); }
+    catch (e) { toast(String((e && e.message) || e)); }
+    views.home();
+  }));
+  const pushLive = (titleHtml, items, loader, pendKey, rowKey, cached) => {
+    if (!(items && items.length) || tab !== 'home' || !document.body.contains(rows)) return;
+    try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
+    const rk = rowKeyFor(rowKey);
+    let btn = '';
+    if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(titleHtml.replace(/<[^>]*>/g, '')); btn = `<button class="btn sm ghost" data-showall="${idx}">Show all</button>`; }
+    const wrap = `<div class="rowhead"><h2>${titleHtml}${cached ? ' <span class="mute">· cached</span>' : ''}</h2><span class="sp"></span>${btn}</div><div class="row">${items.slice(0, 30).map(card).join('')}</div>`;
+    const ex = rows.querySelector(`[data-rowwrap="${rk}"]`);
+    if (ex) ex.innerHTML = wrap; else rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rk}" data-prow="${esc(pendKey)}">${wrap}</div>`);
+    if (!hero) { hero = items.find(x => x.background) || items[0]; heroItem = hero; showHero(); if (heroItem) enrichHero(heroItem); }
+    bindCards(rows); bindShowAll(rows); bindRetry(rows);
+  };
+  const feedFailLive = (pendKey, rowKey, titleHtml, msg) => {
+    if (tab !== 'home' || !document.body.contains(rows)) return;
+    try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
+    if (rows.querySelector(`[data-prow="${CSS.escape(pendKey)}"]`)) return; // already showing something (cache) for this provider
+    rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2>${titleHtml}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}</div></div>`);
+    bindRetry(rows);
+  };
+  // Never let one provider hang the home screen: 25s cap each, all in parallel.
+  const live = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' timed out')), ms))]);
   if (sel === 'all' || multiOn()) {
+    // Stremio: paint last session's rows instantly, refresh live behind.
     for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
-      try { const items = await stLoader(a, c)(1); if (!items.length) continue;
-        push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, items, stLoader(a, c)); showHero(); } catch {}
-    }
-    html += pendingEngineHtml(); rows.innerHTML = html; bindShowAll(rows);
-    for (const f of orderedFeed()) {
-      try {
-        if (f.kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === f.id); if (!p || !p.hasMainPage || !(p.mainPage || []).length) continue;
-          const mp = p.mainPage[0], rs = await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages);
-          for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []));
-        } else { const p = (S.hkProviders || []).find(x => x.id === f.id); if (!p || !(p.catalogs || []).length) continue;
-          const cat = p.catalogs[0], items = await api('hk:catalog', p.id, cat.id, 1);
-          push(`${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`, items, async (pg) => api('hk:catalog', p.id, cat.id, pg));
-        }
-      } catch {}
+      const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
+      try { const cached = await api('cache:get', stKey(a, c)).catch(() => null); if (cached && cached.metas && cached.metas.length) pushLive(title, mapStrem(a, c, cached), stLoader(a, c), 'st:none', rk, true); } catch {}
       if (tab !== 'home') return;
     }
+    html += pendingEngineHtml(); rows.innerHTML = html; bindShowAll(rows); bindRetry(rows);
+    // Stremio live refresh (cache already on screen).
+    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
+      const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
+      live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => { if (items && items.length) pushLive(title, items, stLoader(a, c), 'st:none', rk, false); }).catch(() => {});
+    }
+    // Engine rows: cached instantly, live in parallel with a hard cap each.
+    // One slow/dead provider can no longer stall the rest.
+    const feed = orderedFeed();
+    await Promise.allSettled(feed.map((f) => (async () => {
+      const pend = (f.kind === 'cs' ? 'cs:' : 'hk:') + String(f.id).toLowerCase();
+      if (f.kind === 'cs') {
+        const p = (S.csProviders || []).find(x => x.name === f.id);
+        if (!p || !p.hasMainPage || !(p.mainPage || []).length) return;
+        const mp = p.mainPage[0], ckey = `cs:${p.name}|${mp.name}|${mp.data}|1`;
+        const title0 = `${esc(p.name)} <span class="mute">· CloudStream</span>`;
+        try {
+          try { const cached = await api('cache:get', ckey).catch(() => null);
+            for (const r of ((cached || []).filter(r => r.items && r.items.length)).slice(0, 2))
+              pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, true);
+          } catch {}
+          if (tab !== 'home') return;
+          const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
+          if (tab !== 'home') return;
+          for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, false);
+        } catch (e) { feedFailLive(pend, 'csrow:' + ckey, title0, (e && e.message) || e); }
+      } else {
+        const p = (S.hkProviders || []).find(x => x.id === f.id);
+        if (!p || !(p.catalogs || []).length) return;
+        const cat = p.catalogs[0], ckey = `hk:${p.id}|${cat.id}|1`;
+        const title = `${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`;
+        try {
+          try { const cached = await api('cache:get', ckey).catch(() => null);
+            if (cached && cached.length) pushLive(title, cached, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, true);
+          } catch {}
+          if (tab !== 'home') return;
+          const items = await live(api('hk:catalog', p.id, cat.id, 1), 25000, p.name);
+          if (tab !== 'home') return;
+          pushLive(title, items, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, false);
+        } catch (e) { feedFailLive(pend, 'hkrow:' + ckey, title, (e && e.message) || e); }
+      }
+    })()));
   } else {
     const { kind, id } = PSPLIT(sel);
     if (kind === 'st') {
@@ -234,22 +311,24 @@ async function viewHome() {
     } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
       if (p && p.hasMainPage) {
         for (const mp of (p.mainPage || []).slice(0, 3)) {
-          try { const rs = await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages);
-            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch {}
+          try { const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
+            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
           if (tab !== 'home') return;
         }
       } else {
         rows.innerHTML = `<div class="empty">CloudStream engine is ${startingEngines ? 'starting — rows appear automatically' : 'not running yet'}.${esc(S.csErr ? ' ' + S.csErr : '')}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Start engine &amp; retry</button></div>`;
       }
     } else if (kind === 'hk') {
-      const live = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
-      if (live) {
-        for (const cat of (live.catalogs || []).slice(0, 3)) {
-          try { push(`${esc(cat.name)} <span class="mute">· ${esc(live.name)}</span>`, await api('hk:catalog', live.id, cat.id, 1), async (pg) => api('hk:catalog', live.id, cat.id, pg)); } catch {}
+      const liveP = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
+      if (liveP) {
+        for (const cat of (liveP.catalogs || []).slice(0, 3)) {
+          try { push(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, await live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name), async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(liveP.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`; }
           if (tab !== 'home') return;
         }
       } else {
-        rows.innerHTML = `<div class="empty">Hikari engine is ${startingEngines ? 'starting — rows appear automatically' : 'not running yet'}.${esc(S.hkErr ? ' ' + S.hkErr : '')}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Start engine &amp; retry</button></div>`;
+        const fail = hkFailFor(id);
+        rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
+          : `<div class="empty">Hikari engine is ${startingEngines ? 'starting — rows appear automatically' : 'not running yet'}.${esc(S.hkErr ? ' ' + S.hkErr : '')}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Start engine &amp; retry</button></div>`;
       }
     } else {
       rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
@@ -257,11 +336,11 @@ async function viewHome() {
   }
   showHero();
   if (heroItem) enrichHero(heroItem);
-  rows.querySelectorAll('[data-retryeng]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; ensureEngines(); toast('Engine starting…'); }));
-  if (!html) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
+  bindRetry(rows);
+  if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
   // Engines boot async (JVM cold start) — re-check while on home and fill in
   // catalogue rows the moment they go live, preserving scroll position.
-  const sig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), !!S.csRunning, !!S.hkRunning]);
+  const sig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), (S.hkErrors || []).length, !!S.csRunning, !!S.hkRunning]);
   let last = sig();
   try { clearInterval(homePoll); } catch {}
   homePoll = setInterval(async () => {
@@ -270,6 +349,7 @@ async function viewHome() {
       const a = await api('cs:status').catch(() => null), b = await api('hk:status').catch(() => null);
       if (a && a.providers) S.csProviders = a.providers;
       if (b && b.providers) S.hkProviders = b.providers;
+      if (b && b.errors) S.hkErrors = b.errors;
       if (a) S.csRunning = !!a.running;
       if (b) S.hkRunning = !!b.running;
     } catch {}

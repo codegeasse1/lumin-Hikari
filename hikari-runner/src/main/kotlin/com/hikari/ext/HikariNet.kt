@@ -27,6 +27,9 @@ data class HikariResponse(
  */
 object HikariNet {
 
+    /** Desktop Context extensions can use instead of an Android Activity. */
+    val appContext: android.content.Context get() = android.content.DesktopContext
+
     /** Browser-like headers for scraping (desktop Chrome fingerprint). */
     val browserHeaders: Map<String, String> = mapOf(
         "User-Agent" to com.hikari.app.net.Http.UA,

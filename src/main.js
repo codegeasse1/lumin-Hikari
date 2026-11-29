@@ -118,13 +118,24 @@ const getText = async (u, o) => (await http(u, o)).text();
 const normBase = (u) => u.trim().replace(/^stremio:\/\//, 'https://').replace(/\/manifest\.json.*$/, '').replace(/\/+$/, '');
 const rawGh = (u) => u.replace(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/?$/, 'https://raw.githubusercontent.com/$1/$2/main');
 
+// ---- Catalogue cache: last session's rows paint instantly, refreshed live behind ----
+const catCacheFile = () => path.join(dataDir(), 'catalog-cache.json');
+let catCache = {};
+try { catCache = JSON.parse(fs.readFileSync(catCacheFile(), 'utf8')) || {}; } catch { catCache = {}; }
+const catGet = (k) => { try { const e = catCache[k]; if (!e) return null; if (Date.now() - e.ts > 24 * 3600 * 1000) return null; return e.items; } catch { return null; } };
+const catSet = (k, items) => { try { catCache[k] = { ts: Date.now(), items: (items && items.slice ? items.slice(0, 60) : items) }; const ks = Object.keys(catCache); if (ks.length > 150) for (const kk of ks.slice(0, ks.length - 150)) delete catCache[kk]; fs.writeFileSync(catCacheFile(), JSON.stringify(catCache)); } catch {} };
+
 // ---- Stremio addon protocol ----
 const stremio = {
   async add(url) {
     const base = normBase(url), manifest = await getJson(base + '/manifest.json');
     store.addons = store.addons.filter(a => a.base !== base).concat({ base, manifest }); save(); return store.addons;
   },
-  catalog: (base, type, id, extra) => getJson(`${base}/catalog/${type}/${id}${extra ? '/' + extra : ''}.json`),
+  catalog: async (base, type, id, extra) => {
+    const k = `st:${base}|${type}|${id}|${extra || 'p1'}`;
+    try { const j = await getJson(`${base}/catalog/${type}/${id}${extra ? '/' + extra : ''}.json`); catSet(k, j); return j; }
+    catch (e) { const c = catGet(k); if (c) return c; throw e; }
+  },
   meta: (base, type, id) => getJson(`${base}/meta/${type}/${encodeURIComponent(id)}.json`),
   async streams(type, id) {
     const jobs = store.addons.filter(a => (a.manifest.resources || []).some(r => (r.name || r) === 'stream')).map(async a => {
@@ -424,6 +435,7 @@ const handlers = {
   'cs3:add': cs3.addRepo, 'cs3:install': cs3.install,
   'player:headers': (url, headers) => { try { streamHeaders.set(new URL(url).origin, headers || {}); } catch {} return true; },
   'open:external': (u) => shell.openExternal(u),
+  'cache:get': (k) => catGet(k),
 };
 
 let playerOpen = false;
@@ -591,15 +603,19 @@ Object.assign(handlers, {
     { id: 'anime', title: 'Popular Anime', path: '/discover/tv', type: 'series', params: { with_genres: '16', with_origin_country: 'JP', sort_by: 'popularity.desc' } },
   ]),
   'nuvio:catalog': async (rowId, page) => {
-    const rows = handlers['nuvio:rows']();
-    const def = rows.find(r => r.id === rowId) || rows[0];
-    const j = await tmdbGet(def.path, { ...def.params, page: Math.max(1, page || 1) });
-    return ((j.results || []).filter(r => r.media_type !== 'person')).map(r => {
-      const isTv = def.type === 'series' || r.media_type === 'tv' || (!r.title && !!r.name);
-      return { id: `tmdb:${r.id}`, tmdb: r.id, name: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'),
-        backdrop: tmdbImg(r.backdrop_path, 'w780'), type: isTv ? 'series' : 'movie',
-        year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average, overview: r.overview };
-    });
+    const k = `nv:${rowId}|${Math.max(1, page || 1)}`;
+    try {
+      const rows = handlers['nuvio:rows']();
+      const def = rows.find(r => r.id === rowId) || rows[0];
+      const j = await tmdbGet(def.path, { ...def.params, page: Math.max(1, page || 1) });
+      const items = ((j.results || []).filter(r => r.media_type !== 'person')).map(r => {
+        const isTv = def.type === 'series' || r.media_type === 'tv' || (!r.title && !!r.name);
+        return { id: `tmdb:${r.id}`, tmdb: r.id, name: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'),
+          backdrop: tmdbImg(r.backdrop_path, 'w780'), type: isTv ? 'series' : 'movie',
+          year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average, overview: r.overview };
+      });
+      catSet(k, items); return items;
+    } catch (e) { const c = catGet(k); if (c) return c; throw e; }
   },
 });
 
@@ -695,7 +711,11 @@ async function csStart() {
   p.on('exit', () => { csProc = null; csProviders = []; for (const w of csPend.values()) { clearTimeout(w.t); w.reject(new Error('CloudStream engine stopped. ' + csErr.split('\n').filter(Boolean).slice(-2).join(' '))); } csPend.clear(); });
   try { await csCall('ping', {}, 90000); } catch (e) { try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
-  for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.cs3'))) { try { csProviders = await csCall('plugin', { path: path.join(dir, f), trust: !!(store.settings && store.settings.csTrust) }, 120000); } catch (e) { console.warn('cs3 load failed', f, e.message); } }
+  // Loads run in parallel: one hanging plugin must never stall the rest.
+  csProviders = await Promise.all(fs.readdirSync(dir).filter(f => f.endsWith('.cs3')).map(async (f) => {
+    try { const r = await csCall('plugin', { path: path.join(dir, f), trust: !!(store.settings && store.settings.csTrust) }, 120000); return r; }
+    catch (e) { console.warn('cs3 load failed', f, e.message); return null; }
+  })).then(() => csCall('providers').catch(() => csProviders)); // authoritative list after all loads settle
   csProviders = await csCall('providers').catch(() => csProviders);
   return csProviders;
 }
@@ -704,7 +724,11 @@ handlers['cs:start'] = csStart;
 handlers['cs:stop'] = () => { if (csProc) csProc.kill(); return true; };
 handlers['cs:status'] = () => ({ running: !!csProc, providers: csProviders, err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
 handlers['cs:search'] = async (provider, q) => (await csCall('search', { provider, query: q, page: 1 })).map(csItem(provider));
-handlers['cs:main'] = async (provider, name, data, horiz, page) => (await csCall('main', { provider, page: page || 1, name, data, horizontalImages: !!horiz })).map(r => ({ name: r.name, items: r.list.map(csItem(provider)) }));
+handlers['cs:main'] = async (provider, name, data, horiz, page) => {
+  const k = `cs:${provider}|${name}|${data}|${page || 1}`;
+  try { const rs = (await csCall('main', { provider, page: page || 1, name, data, horizontalImages: !!horiz })).map(r => ({ name: r.name, items: r.list.map(csItem(provider)) })); catSet(k, rs); return rs; }
+  catch (e) { const c = catGet(k); if (c) return c; throw e; }
+};
 handlers['cs:details'] = async (provider, url) => {
   const d = await csCall('details', { provider, url }); if (!d) throw new Error('Provider returned no details'); const j = d.json || {}; let list = [];
   if (Array.isArray(j.episodes)) list = j.episodes; else if (j.episodes && typeof j.episodes === 'object') for (const [k, v] of Object.entries(j.episodes)) list.push(...(v || []).map(e => ({ ...e, _dub: k })));
@@ -721,16 +745,41 @@ handlers['cs3:install'] = async (repoUrl, name) => {
   const r = await _csi(repoUrl, name);
   const p = store.cs3.find(x => x.url === repoUrl).plugins.find(x => x.name === name);
   if (p && p.installed) {
-    try {
-      await csStart();
-      csProviders = await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000);
-      csProviders = await csCall('providers').catch(() => csProviders);
-      logInfo(`CloudStream provider live: ${p.name} (${csProviders.length} total)`);
-    } catch (e) { logErr('cs3 install/load:', e.message); throw new Error('Installed, but the engine could not load it yet: ' + e.message); }
+    // Instant install: return now, load into the engine in the background.
+    // Home picks the catalogue up live; failures land in the engine log.
+    logInfo(`Installed "${p.name}" — loading into engine in background…`);
+    csStart().then(async () => {
+      try {
+        await csCall('plugin', { path: path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), trust: !!store.settings.csTrust }, 120000);
+        csProviders = await csCall('providers').catch(() => csProviders);
+        logInfo(`CloudStream provider live: ${p.name} (${csProviders.length} total)`);
+      } catch (e) { logErr('cs3 install/load:', e.message); }
+    }).catch(e => logErr('cs3 install/load:', e.message));
   }
   return r;
 };
-handlers['store:get'] = () => ({ ...store, csProviders, hkProviders, hikari: store.hikari || [] });
+handlers['store:get'] = () => ({ ...store, csProviders, hkProviders, hkErrors, hikari: store.hikari || [] });
+// Retry that actually reloads: starts a down engine, else re-loads every
+// installed file in parallel so one fixed/failed extension can't wedge the rest.
+handlers['hk:reload'] = async () => {
+  await hkStart();
+  await Promise.all(fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar')).map(async (f) => {
+    try { await hkLoadJar(path.join(hkJarDir(), f)); } catch (e) { hkErrors.push(f + ': ' + e.message); }
+  }));
+  hkErrors = hkErrors.slice(-30);
+  hkProviders = await hkCall('providers').catch(() => hkProviders);
+  return { providers: hkProviders, errors: hkErrors };
+};
+handlers['cs:reload'] = async () => {
+  await csStart();
+  const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
+  await Promise.all(fs.readdirSync(dir).filter(f => f.endsWith('.cs3')).map(async (f) => {
+    try { await csCall('plugin', { path: path.join(dir, f), trust: !!(store.settings && store.settings.csTrust) }, 120000); }
+    catch (e) { console.warn('cs3 reload failed', f, e.message); }
+  }));
+  csProviders = await csCall('providers').catch(() => csProviders);
+  return csProviders;
+};
 // Engines start automatically and keep retrying in the background — the user never starts them by hand.
 function autoStart(kind, fn, okMsg) {
   let tries = 0;
@@ -789,7 +838,7 @@ async function hkStart() {
     || (path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')).replace('app.asar', 'app.asar.unpacked');
   if (!fs.existsSync(lib)) { logErr('Hikari runner lib missing at', lib, '(bundled hikari-runner missing?)'); throw new Error('Hikari engine files are missing from this install — reinstall Lumen.'); }
   hkErr = ''; hkBuf = ''; hkErrors = [];
-  const p = spawn(javaBin(), ['-Xmx768m', '-cp', path.join(lib, '*'), 'com.hikari.runner.HikariRunnerMain'], { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
+  const p = spawn(javaBin(), ['-Xmx768m', '-Dlumen.home=' + dataDir(), '-cp', path.join(lib, '*'), 'com.hikari.runner.HikariRunnerMain'], { stdio: ['pipe', 'pipe', 'pipe'] }); hkProc = p;
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { hkBuf += d; let i; while ((i = hkBuf.indexOf('\n')) >= 0) { const line = hkBuf.slice(0, i); hkBuf = hkBuf.slice(i + 1); let m; try { m = JSON.parse(line); } catch { continue; }
     if (m.cb === 'webview') { const reply = (results) => { try { p.stdin.write(JSON.stringify({ op: 'cbresult', cid: m.cid, results }) + '\n'); } catch {} }; wvCapture(m).then(reply).catch(() => reply([])); continue; }
@@ -798,7 +847,11 @@ async function hkStart() {
   p.on('error', (e) => { hkErr = e.message; logErr('[hk-engine] spawn failed:', e.message, '— java was:', javaBin()); });
   p.on('exit', () => { hkProc = null; hkProviders = []; for (const w of hkPend.values()) { clearTimeout(w.t); w.reject(new Error('Hikari engine stopped. ' + hkErr.split('\n').filter(Boolean).slice(-2).join(' '))); } hkPend.clear(); });
   try { await hkCall('ping', {}, 60000); } catch (e) { try { p.kill(); } catch {} throw new Error('Hikari engine failed to start: ' + (hkErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
-  for (const f of fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar'))) { try { await hkLoadJar(path.join(hkJarDir(), f)); } catch (e) { hkErrors.push(f + ': ' + e.message); } }
+  // Loads run in parallel: one hanging extension must never stall the rest.
+  await Promise.all(fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar')).map(async (f) => {
+    try { await hkLoadJar(path.join(hkJarDir(), f)); } catch (e) { hkErrors.push(f + ': ' + e.message); }
+  }));
+  hkErrors = hkErrors.slice(-30);
   return hkProviders;
 }
 const hkItem = (provider) => (m) => { keep(hkMedia, provider + '|' + m.id, m); return { id: m.id, name: m.title, poster: m.posterUrl, type: m.type === 'MOVIE' ? 'movie' : 'series', releaseInfo: m.year || provider, src: 'hk:' + provider }; };
@@ -819,19 +872,26 @@ handlers['hk:install'] = async (repoUrl, name) => {
   if (!p.url) throw new Error(`Extension "${name}" has no download URL in this repo`);
   logInfo(`Downloading Hikari extension "${name}" from ${p.url}`);
   fs.writeFileSync(hkJarFile(name), Buffer.from(await (await httpFile(p.url)).arrayBuffer())); p.installed = true; save();
-  logInfo(`Downloaded "${name}", starting engine to load it…`);
-  try {
-    await hkStart();
-    const r = await hkLoadJar(hkJarFile(name));
-    if (!r.loaded) throw new Error('Installed, but no provider could load: ' + (r.errors || []).join('; ').slice(0, 300));
-    logInfo(`Hikari provider live: ${name} (${hkProviders.length} total)`);
-  } catch (e) { logErr('hk install/load:', e.message); throw new Error('Installed, but the engine could not load it yet: ' + e.message); }
+  // Instant install: return now, load into the engine in the background.
+  // Home picks the catalogue up live; failures land in hkErrors -> FAILED rows.
+  logInfo(`Installed "${name}" — loading into engine in background…`);
+  hkStart().then(async () => {
+    try {
+      const r = await hkLoadJar(hkJarFile(name));
+      if ((r.loaded || 0) > 0) logInfo(`Hikari provider live: ${name} (${hkProviders.length} total)`);
+      else logErr(`Hikari "${name}" loaded 0 providers: ` + (r.errors || []).join('; ').slice(0, 300));
+    } catch (e) { logErr('hk install/load:', e.message); hkErrors.push(name + '.jar: ' + e.message); hkErrors = hkErrors.slice(-30); }
+  }).catch(e => { logErr('hk install/load:', e.message); });
   return store.hikari;
 };
 handlers['hk:uninstall'] = async (repoUrl, name) => { try { fs.unlinkSync(hkJarFile(name)); } catch {} const p = (store.hikari || []).find(r => r.url === repoUrl).plugins.find(x => x.name === name); p.installed = false; save(); return store.hikari; };
 const _rm = handlers['remove'];
 handlers['remove'] = (kind, key) => { if (kind === 'hikari') { store.hikari = (store.hikari || []).filter(r => r.url !== key); save(); return store; } return _rm(kind, key); };
-handlers['hk:catalog'] = async (provider, catalogId, page) => (await hkCall('catalog', { provider, catalogId, page: page || 1 })).map(hkItem(provider));
+handlers['hk:catalog'] = async (provider, catalogId, page) => {
+  const k = `hk:${provider}|${catalogId}|${page || 1}`;
+  try { const items = (await hkCall('catalog', { provider, catalogId, page: page || 1 })).map(hkItem(provider)); catSet(k, items); return items; }
+  catch (e) { const c = catGet(k); if (c) return c; throw e; }
+};
 handlers['hk:search'] = async (provider, q) => (await hkCall('search', { provider, query: q, page: 1 })).map(hkItem(provider));
 handlers['hk:details'] = async (provider, mediaId) => {
   const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };
