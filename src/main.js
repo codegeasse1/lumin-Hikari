@@ -452,6 +452,16 @@ Object.assign(handlers, {
     const [c, d] = await Promise.all([getJson(`https://api.themoviedb.org/3/${kind}/${id}/credits?api_key=${encodeURIComponent(key)}`), getJson(`https://api.themoviedb.org/3/${kind}/${id}?api_key=${encodeURIComponent(key)}`).catch(() => ({}))]);
     return { cast: ((c.cast || []).slice(0, 18)).map(p => ({ name: p.name, character: p.character, photo: tmdbImg(p.profile_path, 'w185') })), studios: ((d.production_companies || []).slice(0, 6)).map(s => ({ name: s.name, logo: tmdbImg(s.logo_path, 'w185') })) };
   },
+  'meta:search': async (q) => {
+    const key = tmdbKey(), out = [];
+    for (const kind of ['tv', 'movie']) {
+      try {
+        const j = await getJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(q)}&page=1`);
+        for (const r of (j.results || []).slice(0, 10)) out.push({ id: 'tmdb:' + r.id, tmdb: r.id, name: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), backdrop: tmdbImg(r.backdrop_path, 'w780'), type: kind === 'movie' ? 'movie' : 'series', year: (r.release_date || r.first_air_date || '').slice(0, 4) });
+      } catch {}
+    }
+    return out;
+  },
   'tmdb:season': async (id, season) => {
     const key = tmdbKey();
     const j = await getJson(`https://api.themoviedb.org/3/tv/${id}/season/${season || 1}?api_key=${encodeURIComponent(key)}`);

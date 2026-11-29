@@ -156,18 +156,17 @@ function pendingEngineHtml() {
   for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
     const n = String(p.name).toLowerCase();
     if (!p.installed || liveCs.has(n) || csMappedLive.has(n)) continue;
-    out.push({ kind: 'cs', label: 'CloudStream', name: p.name, fail: csFailFor(p.name) });
+    out.push({ kind: 'cs', name: p.name, fail: csFailFor(p.name) });
   }
   for (const r of (S.hikari || [])) for (const p of (r.plugins || [])) {
     const n = String(p.name).toLowerCase();
-    // Bridged jars run inside the CloudStream engine — their rows render as
-    // CS rows, so no Hikari placeholder may claim the engine is down.
+    // Bridged jars run inside the shared backend — their rows render as
+    // normal rows, so no placeholder may claim anything is missing.
     if (!p.installed || p.bridgedCs || liveHk.has(n) || hkMappedLive.has(n)) continue;
-    out.push({ kind: 'hk', label: 'Hikari', name: p.name, fail: hkFailFor(p.name) });
+    out.push({ kind: 'hk', name: p.name, fail: hkFailFor(p.name) });
   }
   if (!out.length) return '';
-  const engErr = esc([S.csErr, S.hkErr].filter(Boolean).join(' · ').slice(0, 220));
-  return out.map(o => `<div data-pending="${o.kind}:${esc(o.name.toLowerCase())}"><div class="rowhead"><h2>${esc(o.name)} <span class="mute">· ${esc(o.label)}</span></h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${o.kind}">Retry</button></div>${o.fail ? `<div class="empty err">Failed to load: ${esc(String(o.fail).slice(0, 300))}</div>` : `<div class="empty">${startingEngines ? 'Starting engine… rows appear automatically.' : 'Engine not running yet.'}${engErr ? ' ' + engErr : ''}</div>`}</div>`).join('');
+  return out.map(o => `<div data-pending="${o.kind}:${esc(o.name.toLowerCase())}"><div class="rowhead"><h2>${esc(o.name)}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${o.kind}">Retry</button></div>${o.fail ? `<div class="empty err">Failed to load: ${esc(String(o.fail).slice(0, 300))}</div>` : `<div class="empty">Loading…</div>`}</div>`).join('');
 }
 
 // Upgrade the home hero to a high-quality TMDB backdrop once rows have loaded.
@@ -318,7 +317,7 @@ async function viewHome() {
         const p = (S.csProviders || []).find(x => x.name === f.id);
         if (!p || !p.hasMainPage || !(p.mainPage || []).length) return;
         const mp = p.mainPage[0], ckey = `cs:${p.name}|${mp.name}|${mp.data}|1`;
-        const title0 = `${esc(p.name)} <span class="mute">· CloudStream</span>`;
+        const title0 = `${esc(p.name)}`;
         try {
           try { const cached = await api('cache:get', ckey).catch(() => null);
             for (const r of ((cached || []).filter(r => r.items && r.items.length)).slice(0, 2))
@@ -369,11 +368,11 @@ async function viewHome() {
       if (p && p.hasMainPage) {
         for (const mp of (p.mainPage || []).slice(0, 3)) {
           try { const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
-            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
+            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
           if (tab !== 'home') return;
         }
       } else {
-        rows.innerHTML = `<div class="empty">CloudStream engine is ${startingEngines ? 'starting — rows appear automatically' : 'not running yet'}.${esc(S.csErr ? ' ' + S.csErr : '')}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Start engine &amp; retry</button></div>`;
+        rows.innerHTML = `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
       }
     } else if (kind === 'hk') {
       const liveP = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
@@ -385,7 +384,7 @@ async function viewHome() {
       } else {
         const fail = hkFailFor(id);
         rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
-          : `<div class="empty">Hikari engine is ${startingEngines ? 'starting — rows appear automatically' : 'not running yet'}.${esc(S.hkErr ? ' ' + S.hkErr : '')}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Start engine &amp; retry</button></div>`;
+          : `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`;
       }
     } else {
       rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
@@ -431,30 +430,32 @@ async function openProvDialog() {
   try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; } catch {}
   try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; } catch {}
   const provs = installedProviders();
-  let typeF = '';
+  let typeF = '', provQ = '';
+  const forSearch = tab === 'search';
   const types = [['movie', 'Movies'], ['series', 'Series'], ['anime', 'Anime'], ['doc', 'Docs'], ['live', 'Live']];
   const match = (p) => !typeF || (p.types || []).some(t => String(t).toLowerCase().includes(typeF)) || (!(p.types || []).length);
   const sub = (p) => {
-    if (p.kind === 'nv') return 'nuvio · catalogs + streams';
-    if (p.kind === 'st') return `stremio · ${p.cats.length} catalogs`;
-    if (p.live) return `${esc(p.sub)} · ${p.cats.length} catalogs`;
-    return `${esc(p.sub)} · installed (engine starting…)`;
+    if (p.kind === 'nv') return 'catalogs + streams';
+    if (p.kind === 'st') return `${p.cats.length} catalogs`;
+    if (p.live) return `${p.cats.length} catalogs`;
+    return 'installed';
   };
   const render = () => {
     const sel = selProv(), multi = multiOn();
-    const list = provs.filter(match);
-    $('.sheet').innerHTML = `<h1 style="font-size:22px">${multi ? 'Manage Home Screen Feed' : 'Select Provider'}</h1>
-    <p class="mute">${multi ? 'Mix, reorder, and customize multiple providers.' : 'Choose a provider to display on your Home Screen.'}</p>
+    const list = provs.filter(match).filter(p => !provQ || (p.name || '').toLowerCase().includes(provQ));
+    $('.sheet').innerHTML = `<h1 style="font-size:22px">${multi ? 'Manage Home Screen Feed' : (forSearch ? 'Search in provider' : 'Select Provider')}</h1>
+    <p class="mute">${multi ? 'Mix, reorder, and customize multiple providers.' : (forSearch ? 'Searches below run only inside the selected extension. Pick All for everything.' : 'Choose a provider to display on your Home Screen.')}</p>
     <div class="flex" style="margin:12px 0"><span class="sp mute">Enable Multi-Provider Feed</span><label class="switch"><input type="checkbox" id="multit" ${multi ? 'checked' : ''}><span class="tr"></span></label></div>
-    <div class="ptabs">${types.map(([k, l]) => `<button data-t="${k}" class="${typeF === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="ptabs">${types.map(([k, l]) => `<button data-t="${k}" class="${typeF === k ? 'on' : ''}">${l}</button>`).join('')}<span class="sp"></span><input class="in" id="provq" placeholder="Search extensions…" value="${esc(provQ)}" style="max-width:210px"></div>
     ${multi ? `<div class="flex"><div class="sp"><b>Active Providers Feed</b></div><div><b>Available Plugins</b></div></div><div id="feedcols"></div>`
     : `<div class="provgrid"><button class="provcard ${sel === 'all' ? 'sel' : ''}" data-sel="all"><span class="av">✦</span><span class="sp"><b>All</b><br><small>Everything installed</small></span></button>
       ${list.map(p => `<button class="provcard ${p.live === false ? 'off' : ''} ${sel === PKEY(p.kind, p.id) ? 'sel' : ''}" data-sel="${esc(PKEY(p.kind, p.id))}"><span class="av">${esc((p.name || '?').slice(0, 1))}</span><span class="sp"><b>${esc(p.name)}</b><br><small>${sub(p)}</small></span></button>`).join('') || '<div class="empty">No extensions installed yet — add one in Extensions.</div>'}</div>`}
     <div class="flex" style="margin-top:14px"><span class="sp"></span><button class="btn" id="provsave">Save &amp; Close</button></div>`;
     $('.ptabs').querySelectorAll('button').forEach(b => b.onclick = () => { typeF = typeF === b.dataset.t ? '' : b.dataset.t; render(); });
+    const pq = $('#provq'); if (pq) pq.oninput = () => { provQ = pq.value.trim().toLowerCase(); document.querySelectorAll('.provgrid .provcard').forEach(c => { const b = c.querySelector('b'); c.style.display = !provQ || (b && b.textContent.toLowerCase().includes(provQ)) ? '' : 'none'; }); };
     const mt = $('#multit'); if (mt) mt.onchange = guard(async () => { await api('settings:set', { multiFeed: mt.checked }); await refresh(); render(); });
-    $('.sheet').querySelectorAll('[data-sel]').forEach(b => b.onclick = guard(async () => { await api('settings:set', { selProv: b.dataset.sel }); await refresh(); modal.hidden = true; views.home(); }));
-    $('#provsave').onclick = async () => { modal.hidden = true; await refresh(); views.home(); };
+    $('.sheet').querySelectorAll('[data-sel]').forEach(b => b.onclick = guard(async () => { await api('settings:set', { selProv: b.dataset.sel }); await refresh(); modal.hidden = true; (views[tab === 'search' ? 'search' : 'home'] || views.home)(); }));
+    $('#provsave').onclick = async () => { modal.hidden = true; await refresh(); (views[tab === 'search' ? 'search' : 'home'] || views.home)(); };
     if (multi) renderFeed();
   };
   const renderFeed = () => {
@@ -462,7 +463,7 @@ async function openProvDialog() {
     const order = orderedFeed(), off = new Set((S.settings && S.settings.feedOff) || []);
     const on = order.filter(f => !off.has(f.key)), avail = installedProviders().filter(p => !order.some(f => f.key === PKEY(p.kind, p.id)));
     const pname = (f) => ((installedProviders().find(p => PKEY(p.kind, p.id) === f.key) || {}).name || f.id);
-    host.innerHTML = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px"><div>${on.map((f, i) => `<div class="feeditem"><span class="grip">⋮⋮</span><b>${i + 1}.</b><span class="sp"><b>${esc(pname(f))}</b><br><small class="mute">${esc(f.key)}</small></span><button class="ib" data-mv="${i},-1">↑</button><button class="ib" data-mv="${i},1">↓</button><button class="ib danger" data-rmf="${esc(f.key)}">✕</button></div>`).join('') || '<div class="empty">None active</div>'}</div>
+    host.innerHTML = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px"><div>${on.map((f, i) => `<div class="feeditem"><span class="grip">⋮⋮</span><b>${i + 1}.</b><span class="sp"><b>${esc(pname(f))}</b></span><button class="ib" data-mv="${i},-1">↑</button><button class="ib" data-mv="${i},1">↓</button><button class="ib danger" data-rmf="${esc(f.key)}">✕</button></div>`).join('') || '<div class="empty">None active</div>'}</div>
     <div>${avail.map(p => `<div class="feeditem"><span class="av" style="width:36px;height:36px;border-radius:50%;background:#7c5cff33;display:flex;align-items:center;justify-content:center">${esc((p.name || '?').slice(0, 1))}</span><span class="sp"><b>${esc(p.name)}</b><br><small class="mute">${esc(p.sub)}</small></span><button class="ib" data-addf="${esc(PKEY(p.kind, p.id))}">＋</button></div>`).join('') || '<div class="empty">All plugins are active</div>'}</div></div>`;
     host.querySelectorAll('[data-mv]').forEach(b => b.onclick = guard(async () => { const [i, d] = b.dataset.mv.split(',').map(Number); const arr = (S.settings.feedOrder && S.settings.feedOrder.length ? [...S.settings.feedOrder] : orderedFeed().map(f => f.key)); const k = arr[i]; arr.splice(i, 1); arr.splice(Math.max(0, Math.min(arr.length, i + d)), 0, k); await api('settings:set', { feedOrder: arr }); await refresh(); render(); }));
     host.querySelectorAll('[data-rmf]').forEach(b => b.onclick = guard(async () => { const off2 = [...((S.settings && S.settings.feedOff) || []), b.dataset.rmf]; await api('settings:set', { feedOff: off2 }); await refresh(); render(); }));
@@ -472,17 +473,40 @@ async function openProvDialog() {
   render();
 }
 function viewSearch() {
-  $('#view').innerHTML = '<h1>Search</h1><input class="in" id="q" placeholder="Search movies, series, anime across all sources…" autofocus><div id="res"></div>';
+  const provs = installedProviders();
+  const sel = selProv();
+  const selName = sel === 'all' ? 'All' : ((provs.find(p => PKEY(p.kind, p.id) === sel) || {}).name || 'All');
+  $('#view').innerHTML = `<div class="homebar"><h1>Search</h1><button class="provpill" id="provpill2"><span class="dot"></span>${esc(selName)} ▾</button></div><input class="in" id="q" placeholder="Search movies, series, anime across all sources…" autofocus><div id="res"></div>`;
+  $('#provpill2').onclick = openProvDialog;
   let tmr; $('#q').oninput = (e) => { clearTimeout(tmr); tmr = setTimeout(() => runSearch(e.target.value.trim()), 350); };
 }
 const runSearch = guard(async (q) => {
   const res = $('#res'); if (!q) return res.innerHTML = ''; res.innerHTML = '<div class="empty">Searching…</div>'; let html = '';
+  const sel = selProv();
   const jobs = [];
-  for (const a of S.addons) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search')))
-    jobs.push(api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q)).then(j => ({ title: `${a.manifest.name} · ${c.type}`, items: (j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })) })));
-  for (const n of tickedCs()) jobs.push(api('cs:search', n, q).then(items => ({ title: `${n} (CloudStream)`, items })));
-  for (const n of tickedHk()) jobs.push(api('hk:search', n, q).then(items => ({ title: `${n} (Hikari)`, items })));
-  for (const s of S.scrapers) jobs.push(api('hikari:search', s.name, q).then(items => ({ title: `${s.name} (scraper)`, items })));
+  if (!sel || sel === 'all') {
+    for (const a of S.addons) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search')))
+      jobs.push(api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q)).then(j => ({ title: `${a.manifest.name} · ${c.type}`, items: (j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })) })));
+    for (const n of tickedCs()) jobs.push(api('cs:search', n, q).then(items => ({ title: `${n}`, items })));
+    for (const n of tickedHk()) jobs.push(api('hk:search', n, q).then(items => ({ title: `${n}`, items })));
+    for (const s of S.scrapers) jobs.push(api('hikari:search', s.name, q).then(items => ({ title: `${s.name}`, items })));
+  } else {
+    const { kind, id } = PSPLIT(sel);
+    if (kind === 'st') {
+      const a = (S.addons || []).find(x => x.base === id);
+      if (a) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search')))
+        jobs.push(api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q)).then(j => ({ title: `${a.manifest.name} · ${c.type}`, items: (j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })) })));
+    }
+    else if (kind === 'cs') jobs.push(api('cs:search', id, q).then(items => ({ title: `${id}`, items })));
+    else if (kind === 'hk') jobs.push(api('hk:search', id, q).then(items => ({ title: `${id}`, items })));
+    else if (kind === 'nv') {
+      try {
+        const r = await api('meta:search', q);
+        html = `<h2>TMDB results · plays through installed scrapers</h2><div class="grid">${r.map(card).join('')}</div>`;
+      } catch (e) { html = `<div class="empty">${esc((e && e.message) || e)}</div>`; }
+      res.innerHTML = html || '<div class="empty">No results.</div>'; bindCards(res); return;
+    }
+  }
   for (const p of await Promise.allSettled(jobs)) if (p.status === 'fulfilled' && p.value.items.length) html += `<h2>${esc(p.value.title)}</h2><div class="grid">${p.value.items.map(card).join('')}</div>`;
   res.innerHTML = html || '<div class="empty">No results.</div>'; bindCards(res);
 });
@@ -493,6 +517,8 @@ let viewBackShow = 'home'; // where show-all ← returns to
 let homePoll = null; // engine-liveness poller while on home
 let startingEngines = false;
 const engineOf = (s) => s.engine || (/hikari/i.test(s.source || '') ? 'hikari' : /nuvio/i.test(s.source || '') ? 'nuvio' : /cloudstream/i.test(s.source || '') ? 'cloudstream' : 'stremio');
+// Display name for a server row: provider name only, never the backend that fetched it.
+const srcOf = (s) => String((s && s.source) || '').replace(/^(hikari|cloudstream|nuvio|stremio)\s*[·|\-–—:]\s*/i, '').trim() || 'Other';
 
 async function openDetail(m) {
   try { $('#modal').hidden = true; } catch {}
@@ -572,7 +598,9 @@ async function openDetail(m) {
         } catch {}
       }
     }
-    const stillFor = (e, i) => e.image || (stills[i + 1] && stills[i + 1].still) || (stills['s' + curSn + 'e' + (i + 1)] && stills['s' + curSn + 'e' + (i + 1)].still) || meta.backdrop || meta.poster || '';
+    const epNumOf = (e, i) => { const m = String((e && e.title) || '').match(/S\d+\s*E(\d+)/i) || String((e && e.id) || '').match(/:(\d+):[^:]*$/); const n = m ? +m[1] : NaN; return Number.isFinite(n) && n > 0 ? n : (i + 1); };
+    // TMDB stills win: provider art is often the same poster on every episode.
+    const stillFor = (e, i) => { const n = epNumOf(e, i); return (stills[n] && stills[n].still) || (stills['s' + curSn + 'e' + n] && stills['s' + curSn + 'e' + n].still) || e.image || meta.backdrop || meta.poster || ''; };
     const isSeries = meta.type !== 'movie' && eps.length > 1;
     meta.__mid = m.id;
     const page = $('.dpage');
@@ -607,7 +635,7 @@ async function openDetail(m) {
       <div class="dx-bg"><i class="on" style="background-image:url('${esc(meta.backdrop || meta.poster || '')}')"></i><i></i></div>
       <button class="dx-back" id="dback" aria-label="Back">${ICON.back}</button>
       <section class="dx-hero">
-        <span class="dx-src">${esc(isCS ? 'CloudStream · ' + prov : isHK ? 'Hikari · ' + prov : (meta.src || 'Stremio'))}</span>
+        <span class="dx-src">${esc((isCS || isHK) ? prov : (meta.src && String(meta.src).startsWith('nuvio:') ? 'Nuvio' : (meta.src && String(meta.src).startsWith('tmdb:') ? 'TMDB' : (meta.src || 'Stremio'))))}</span>
         <h1 class="dx-title">${esc(meta.name)}</h1>
         <div class="dx-meta">${metaBits.map(esc).join('<span class="dot">•</span>')}${facts && facts.status ? `<span class="dx-age">${esc(facts.status)}</span>` : ''}</div>
         <div class="dx-rates">${tinfo && tinfo.rating ? badge('tmdb', 'TMDB', Number(tinfo.rating).toFixed(1)) : ''}${meta.imdbRating ? badge('imdb', 'IMDb', meta.imdbRating) : ''}${(meta.genres || []).length ? `<span class="dx-genres">${(meta.genres || []).slice(0, 4).map(esc).join(', ')}</span>` : ''}</div>
@@ -616,7 +644,7 @@ async function openDetail(m) {
         ${(meta.description || meta.overview || '').length > 190 ? '<button class="dx-more" id="dmore">Read more</button>' : ''}
         <div class="dx-actions"><button class="dx-play" id="watch">${ICON.play}<span>${isSeries ? 'Play E1' : 'Play'}</span></button><button class="dx-ico" id="fav" title="My list"></button>${trailer ? `<button class="dx-ico" id="trailer" title="Trailer">${ICON.film}</button>` : ''}</div>
       </section>
-      ${isSeries ? `<section class="dx-sec"><div class="dx-sechead"><h2>Season ${curSn}</h2><small>${eps.length} Episodes</small><div class="dx-tools"><input class="dx-search" id="epq" placeholder="Find episode"><button class="dx-pill" id="epsort">Sort ↓</button></div></div><div class="dx-car" id="epgrid"></div><div class="dx-arrows"><button id="eprev">${ICON.l}</button><button id="enext">${ICON.r}</button></div></section>` : ''}
+      ${isSeries ? `<section class="dx-sec"><div class="dx-sechead"><h2>Season ${curSn}</h2><small id="epcount">${eps.length} Episodes</small><div class="dx-tools"><input class="dx-search" id="epq" placeholder="Find episode"><select class="dx-pill" id="eprange" style="display:none"></select><button class="dx-pill" id="epprev" style="display:none">← Prev</button><button class="dx-pill" id="epnext" style="display:none">Next →</button><button class="dx-pill" id="epsort">Sort ↓</button></div></div><div class="dx-car" id="epgrid"></div><div class="dx-arrows"><button id="eprev">${ICON.l}</button><button id="enext">${ICON.r}</button></div></section>` : ''}
       ${cast.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Cast &amp; Crew</h2><button class="dx-link" id="castall">View All →</button></div><div class="dx-car">${cast.slice(0, 12).map(castCard).join('')}</div></section>` : ''}
       ${videos.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Videos &amp; Trailers</h2><small>${videos.length}</small></div><div class="dx-car">${videos.map((x, i) => `<button class="dx-vid" data-v="${i}"><div class="vt" style="background-image:url('${esc(x.thumb || '')}')"><span class="tg">${esc(String(x.type || 'Video').toUpperCase())}</span><span class="pb">${ICON.play}</span></div><b>${esc(x.name || '')}</b></button>`).join('')}</div></section>` : ''}
       ${shotsUse.length ? `<section class="dx-sec"><div class="dx-sechead"><h2>Screenshots</h2><small>${shotsUse.length}</small></div><div class="dx-mosaic n${Math.min(5, shotsUse.length)}">${shotsUse.slice(0, 5).map((x, i) => `<button class="ms" data-s="${i}" style="background-image:url('${esc(x)}')">${i === 4 && moreShots ? `<span class="more"><b>+${moreShots}</b>more</span>` : ''}</button>`).join('')}</div></section>` : ''}
@@ -656,18 +684,38 @@ async function openDetail(m) {
     const renderEps = (list) => {
       const car = $('#epgrid');
       car.innerHTML = list.map((e) => {
-        const i = eps.indexOf(e), st = stills[i + 1] || stills['s' + curSn + 'e' + (i + 1)] || {}, img = stillFor(e, i);
+        const i = eps.indexOf(e), en = epNumOf(e, i), st = stills[en] || stills['s' + curSn + 'e' + en] || {}, img = stillFor(e, i);
         const parts = String(e.title || '').split('·'), title = (parts.length > 1 ? parts.slice(1).join('·') : parts[0]).trim() || ('Episode ' + (i + 1));
         const date = st.air || st.air_date || st.date || st.release || '', rt = st.runtime ? 'Runtime: ' + st.runtime + 'm' : '', rate = st.rating || st.vote_average || st.vote;
-        return `<button class="dx-ep" data-i="${i}" style="background-image:url('${esc(img)}')">${rate ? `<span class="rt">★ ${Number(rate).toFixed(1)}</span>` : ''}<div class="eb"><small>EPISODE ${i + 1}</small><b>${esc(title)}</b><span>${esc([rt, date ? fmtDate(date) : ''].filter(Boolean).join(' · '))}</span></div></button>`;
+        return `<button class="dx-ep" data-i="${i}" style="background-image:url('${esc(img)}')">${rate ? `<span class="rt">★ ${Number(rate).toFixed(1)}</span>` : ''}<div class="eb"><small>EPISODE ${en}</small><b>${esc(title)}</b><span>${esc([rt, date ? fmtDate(date) : ''].filter(Boolean).join(' · '))}</span></div></button>`;
       }).join('') || '<div class="empty">No episodes match.</div>';
       car.querySelectorAll('.dx-ep').forEach(b => b.onclick = () => openServers(meta, eps, +b.dataset.i));
     };
     if (isSeries) {
-      let desc = false, q = '';
-      const applyEps = () => { let list = eps.filter(e => !q || (e.title || '').toLowerCase().includes(q) || String(eps.indexOf(e) + 1) === q); if (desc) list = [...list].reverse(); renderEps(list); };
+      const RANGE = 30;
+      let desc = false, q = '', r0 = 0;
+      const rsel = $('#eprange'), rpv = $('#epprev'), rnx = $('#epnext'), cnt = $('#epcount');
+      const pages = () => Math.max(1, Math.ceil(eps.length / RANGE));
+      const paintRange = () => {
+        const show = eps.length > RANGE;
+        for (const el of [rsel, rpv, rnx]) if (el) el.style.display = show ? '' : 'none';
+        if (!show || !rsel) return;
+        rsel.innerHTML = Array.from({ length: pages() }, (_, k) => `<option value="${k * RANGE}">${k * RANGE + 1} – ${Math.min(eps.length, k * RANGE + RANGE)}</option>`).join('');
+        r0 = Math.min(r0, (pages() - 1) * RANGE); rsel.value = String(r0);
+      };
+      const applyEps = () => {
+        let list;
+        if (q) list = eps.filter(e => (e.title || '').toLowerCase().includes(q) || String(epNumOf(e, eps.indexOf(e))) === q);
+        else { const arr = desc ? [...eps].reverse() : eps; list = arr.slice(r0, r0 + RANGE); }
+        if (cnt) cnt.textContent = q ? `${list.length} match${list.length === 1 ? '' : 'es'}` : (eps.length > RANGE ? `Showing ${r0 + 1}–${Math.min(eps.length, r0 + RANGE)} of ${eps.length}` : `${eps.length} Episodes`);
+        renderEps(list);
+      };
+      paintRange();
       $('#epq').oninput = (e) => { q = e.target.value.trim().toLowerCase(); applyEps(); };
       $('#epsort').onclick = (e) => { desc = !desc; e.target.textContent = desc ? 'Sort ↑' : 'Sort ↓'; applyEps(); };
+      if (rsel) rsel.onchange = () => { r0 = +rsel.value || 0; applyEps(); };
+      if (rpv) rpv.onclick = () => { r0 = Math.max(0, r0 - RANGE); if (rsel) rsel.value = String(r0); applyEps(); };
+      if (rnx) rnx.onclick = () => { r0 = Math.min((pages() - 1) * RANGE, r0 + RANGE); if (rsel) rsel.value = String(r0); applyEps(); };
       $('#eprev').onclick = () => $('#epgrid').scrollBy({ left: -$('#epgrid').clientWidth * 0.8, behavior: 'smooth' });
       $('#enext').onclick = () => $('#epgrid').scrollBy({ left: $('#epgrid').clientWidth * 0.8, behavior: 'smooth' });
       applyEps();
@@ -678,31 +726,92 @@ async function openDetail(m) {
   } catch (e) { const pg = $('.dpage'); if (pg) pg.innerHTML = `<div class="empty">${esc(e.message)}</div><div style="text-align:center"><button class="btn" onclick="void 0" id="derrback">← Back</button></div>`; const bb = $('#derrback'); if (bb) bb.onclick = () => views.home(); }
 }
 
-// Ask every engine for servers, tagged so the Servers page can filter by chip.
-async function collectServers(meta, id, onOne) {
+// Ask every installed extension for servers, tagged so the Servers page can filter by chip.
+// Universal: the title that was opened is re-searched in every other installed
+// extension (same title → best match → same episode number), so Play on one
+// extension shows servers from ALL installed extensions.
+async function collectServers(meta, id, onOne, ep) {
   const type = meta.type === 'movie' ? 'movie' : 'series';
   const isCS = !!(meta.src && meta.src.startsWith('cs:')), isHK = !!(meta.src && meta.src.startsWith('hk:'));
   const prov = isCS ? meta.src.slice(3) : isHK ? meta.src.slice(3) : null;
-  const out = [];
+  const out = [], seenU = new Set();
+  const key = (r) => r.url || r.externalUrl || ('tor:' + (r.infoHash || '') + ':' + (r.fileIdx || 0));
   const tag = (engine) => (rows) => {
-    const list = (rows || []).filter(Boolean).map(r => ({ ...r, engine: r.engine || engine }));
-    out.push(...list.filter(s => !s.error));
+    const list = ((rows || []).filter(Boolean) || []).map(r => ({ ...r, engine: r.engine || engine })).filter(r => !r.error && key(r) && !seenU.has(key(r)));
+    list.forEach(r => seenU.add(key(r)));
+    out.push(...list);
     try { onOne && onOne([...out]); } catch {}
   };
   const jobs = [];
   const add = (engine, p) => jobs.push(p.then(tag(engine)).catch(() => {}));
+  const q = meta.name || '';
+  const seOf = (t, raw) => { const m = String(t || '').match(/S(\d+)\s*E(\d+)/i) || String(raw || '').match(/:(\d+):[^:]*$/); return m ? [(m[1] !== undefined && m[2] !== undefined) ? +m[1] : 1, m[2] !== undefined ? +m[2] : +m[1]] : [1, null]; };
+  const [curSn, curEn] = seOf(ep && ep.title, (ep && ep.id) || id);
+  const bestOf = (items) => { if (!items || !items.length) return null; const n = q.toLowerCase(); return items.find(x => String(x.name || '').toLowerCase() === n) || items.find(x => String(x.name || '').toLowerCase().includes(n)) || items[0]; };
+  const matchEpNo = (list, no) => { if (no == null) return (list || [])[0] || null; return (list || []).find(e => { const m = String(e.title || '').match(/S\d+\s*E(\d+)/i); if (m && +m[1] === no) return true; const m2 = String(e.id || '').match(/:(\d+):[^:]*$/); return m2 && +m2[1] === no; }) || null; };
+  // Direct (exact-episode) lookups first — fastest, always the right episode.
+  let nuvioDirect = false;
   if (isCS) {
-    for (const n of tickedCs()) add('cloudstream', api('cs:links', n, id));
+    for (const n of tickedCs()) if (n === prov) add('cloudstream', api('cs:links', n, id));
   } else if (isHK) {
-    for (const n of tickedHk()) add('hikari', api('hk:streams', n, meta.id, id));
+    for (const n of tickedHk()) if (n === prov) add('hikari', api('hk:streams', n, meta.id, id));
   } else if (meta.src && String(meta.src).startsWith('tmdb:')) {
-    // TMDB catalogue items (e.g. Nuvio rows): streams resolve through Nuvio scrapers by TMDB id.
-    add('nuvio', api('nuvio:streams', type, id));
+    add('nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
   } else if (meta.src) {
-    add('hikari', api('hikari:streams', meta.src, id));
+    add('scraper', api('hikari:streams', meta.src, id));
   } else {
     add('stremio', api('stremio:streams', type, id));
-    add('nuvio', api('nuvio:streams', type, id));
+    add('nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
+  }
+  // Same title everywhere else (title search → best match → same episode).
+  if (q) {
+    for (const n of tickedCs()) {
+      if (isCS && n === prov) continue;
+      add('cloudstream', (async () => {
+        const res = await api('cs:search', n, q); const b = bestOf(res); if (!b) return [];
+        if (type === 'movie') return api('cs:links', n, b.id);
+        const d = await api('cs:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) return [];
+        return api('cs:links', n, t.id);
+      })().catch(() => []));
+    }
+    for (const n of tickedHk()) {
+      if (isHK && n === prov) continue;
+      add('hikari', (async () => {
+        const res = await api('hk:search', n, q); const b = bestOf(res); if (!b) return [];
+        if (type === 'movie') return api('hk:streams', n, b.id, undefined);
+        const d = await api('hk:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) return [];
+        return api('hk:streams', n, b.id, t.id);
+      })().catch(() => []));
+    }
+    for (const s of (S.scrapers || [])) {
+      if (!isCS && !isHK && meta.src === s.name) continue;
+      add('scraper', (async () => {
+        const res = await api('hikari:search', s.name, q); const b = bestOf(res); if (!b) return [];
+        const list = await api('hikari:episodes', s.name, b.id);
+        if (type === 'movie') return api('hikari:streams', s.name, ((list || [])[0] || {}).id || b.id);
+        const t = matchEpNo(list, curEn); if (!t) return [];
+        return api('hikari:streams', s.name, t.id);
+      })().catch(() => []));
+    }
+    for (const a of (S.addons || [])) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search'))) add('stremio', (async () => {
+      const j = await api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q));
+      const metas = (j.metas || []).slice(0, 2), all = [];
+      for (const mm of metas) {
+        try {
+          const st = await api('stremio:streams', mm.type || c.type, mm.id);
+          for (const s of (st || [])) all.push({ ...s, title: `${mm.name || mm.title || ''} · ${s.title || s.name || ''}` });
+        } catch {}
+      }
+      return all;
+    })().catch(() => []));
+    if (!nuvioDirect) add('nuvio', (async () => {
+      let tid = null;
+      const m1 = String(id || '').match(/^tmdb:(\d+)/) || String(meta.src || '').match(/^tmdb:(\d+)/);
+      if (m1) tid = m1[1]; else if (meta.tmdb) tid = meta.tmdb;
+      else { try { const f = await api('meta:full', q, type, meta.year); tid = f && (f.id || (f.meta && f.meta.tmdb)); } catch {} }
+      if (!tid) return [];
+      return api('nuvio:streams', type, type === 'movie' ? `tmdb:${tid}` : `tmdb:${tid}:${curSn || 1}:${curEn || 1}`);
+    })().catch(() => []));
   }
   await Promise.all(jobs);
   return out;
@@ -719,23 +828,24 @@ async function openServers(meta, eps, epIdx) {
   const epTitle = ep.title || meta.name;
   const curEp = eps.indexOf(ep);
   let bg = meta.backdrop || meta.poster || '';
-  let filter = 'all';
+  let filter = '';
   let servers = [];
   let done = false;
-  const counts = () => ({ all: servers.length, stremio: servers.filter(s => engineOf(s) === 'stremio').length, hikari: servers.filter(s => engineOf(s) === 'hikari').length, nuvio: servers.filter(s => engineOf(s) === 'nuvio').length, cloudstream: servers.filter(s => engineOf(s) === 'cloudstream').length });
   v.innerHTML = `<div class="srvpage"><div class="srvbg" style="background-image:url('${esc(bg)}')"></div><div class="srvshade"></div>
     <div class="srvbody"><button class="dbback" id="srvback">←</button>
     <div class="srvhead"><span class="tag">${esc(meta.type === 'movie' ? 'Movie' : 'Episode')}</span><h1>${esc(meta.name)}</h1><p class="mute">${esc(epTitle)}</p></div>
     <div class="chips" id="srvchips"></div>
     <div id="srvlist"><div class="empty">Asking every source…</div></div></div></div>`;
   $('#srvback').onclick = () => openDetail({ id: meta.__mid || meta.id, type: meta.type, name: meta.name, poster: meta.poster, base: meta.base, src: meta.src });
-  const chips = [['all', 'All'], ['stremio', 'Stremio'], ['hikari', 'Hikari'], ['nuvio', 'Nuvio'], ['cloudstream', 'CloudStream']];
   const render = () => {
-    const c = counts();
-    $('#srvchips').innerHTML = chips.map(([k, l]) => `<button class="chip ${filter === k ? 'on' : ''}" data-f="${k}">${esc(l)} · ${c[k] || 0}</button>`).join('');
-    $('#srvchips').querySelectorAll('[data-f]').forEach(b => b.onclick = () => { filter = b.dataset.f; render(); });
-    const list = servers.filter(s => filter === 'all' || engineOf(s) === filter);
-    $('#srvlist').innerHTML = (list.length ? list.map((s, i) => `<div class="stream" data-i="${servers.indexOf(s)}"><div class="t"><b>${esc(s.source || engineOf(s))}</b>\n${esc(s.title || s.name || s.description || s.url || s.infoHash || '')}</div>${s.url ? '<span class="tag">play</span>' : s.infoHash ? '<span class="tag warn">torrent</span>' : s.externalUrl ? '<span class="tag">open</span>' : ''}</div>`).join('') : (done ? '<div class="empty">No streams found for this filter. Try All — or wait a minute and reopen if engines are still starting (see Extensions).</div>' : '<div class="empty">Asking every source…</div>'))
+    const qf = filter.trim().toLowerCase();
+    const groups = {};
+    for (const s of servers) { const g = srcOf(s); (groups[g] = groups[g] || []).push(s); }
+    const names = Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length);
+    $('#srvchips').innerHTML = `<input class="in" id="srvq" placeholder="Filter ${servers.length} servers…" value="${esc(filter)}">`;
+    const fq = $('#srvq'); if (fq) fq.oninput = () => { filter = fq.value; const pos = fq.selectionStart; render(); const nq = $('#srvq'); if (nq) { nq.focus(); try { nq.setSelectionRange(pos, pos); } catch {} } };
+    const vis = names.map(g => ({ g, rows: groups[g].filter(s => !qf || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(qf)) })).filter(x => x.rows.length);
+    $('#srvlist').innerHTML = (vis.length ? vis.map(({ g, rows }) => `<div class="drg"><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>` + rows.map(s => `<div class="stream" data-i="${servers.indexOf(s)}"><div class="t"><b>${esc(srcOf(s))}</b>\n${esc(s.title || s.name || s.description || s.url || s.infoHash || '')}</div>${s.url ? '<span class="tag">play</span>' : s.infoHash ? '<span class="tag warn">torrent</span>' : s.externalUrl ? '<span class="tag">open</span>' : ''}</div>`).join('')).join('') : (done ? '<div class="empty">No streams found for this filter. Try All — or reopen in a bit, sources load in the background.</div>' : '<div class="empty">Asking every source…</div>'))
       + (done ? '' : `<div class="mute" style="text-align:center;padding:10px">${servers.length} found so far…</div>`);
     $('#srvlist').querySelectorAll('.stream').forEach(el => el.onclick = () => playFromList(servers, +el.dataset.i, epTitle, meta, eps, curEp));
   };
@@ -749,7 +859,7 @@ async function openServers(meta, eps, epIdx) {
       if (hi && tab === 'servers') { bg = hi; const el = document.querySelector('.srvbg'); if (el) el.style.backgroundImage = `url('${hi}')`; }
     }).catch(() => {});
   }
-  servers = await collectServers(meta, ep.id, (live) => { servers = live; if (tab === 'servers') render(); });
+  servers = await collectServers(meta, ep.id, (live) => { servers = live; if (tab === 'servers') render(); }, ep);
   done = true; if (tab === 'servers') render();
   // Expose the finished list to the player drawer even if the user already pressed play.
   window.__lastServers = { list: servers, meta, eps };
@@ -962,7 +1072,6 @@ window.openPlayerServers = () => {
   const dr = $('#drawer');
   if (!dr.hidden && dr.dataset.k === 'Servers') { dr.hidden = true; return; }
   dr.dataset.k = 'Servers'; dr.hidden = false;
-  const order = [['nuvio', 'Nuvio'], ['hikari', 'Hikari'], ['cloudstream', 'CloudStream'], ['stremio', 'Stremio']];
   // Quality buckets parsed from server titles ("VegaMovies 1080p", "4K", ...).
   // Picking a quality filters the list; the play button then tries that
   // quality's servers first.
@@ -987,17 +1096,21 @@ window.openPlayerServers = () => {
       + `<div class="qchips" style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0"><button class="chip${qf === 'all' ? ' on' : ''}" data-q="all">All · ${c.servers.length}</button>`
       + quals.map(w => `<button class="chip${qf === w ? ' on' : ''}" data-q="${esc(w)}">${esc(w)} · ${qCount(w)}</button>`).join('') + `</div>`
       + `<input class="in" id="drq" placeholder="Filter servers…" value="${esc(f || '')}">`
-      + order.map(([k, label]) => {
-        const rows = c.servers.map((s, i) => ({ s, i })).filter(({ s }) => engineOf(s) === k)
-          .filter(({ s }) => (qf === 'all' || qOf(s) === qf))
-          .filter(({ s }) => !q || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(q));
-        if (!rows.length) return '';
-        return `<div class="drg"><b>${label}</b><span class="tag">${rows.length}</span></div>` + rows.map(({ s, i }) => {
-          const chips = qChips(s).map(x => `<span class="tag">${esc(x)}</span>`).join('');
-          const sub = (s.title || s.name || s.url || s.infoHash || '').trim();
-          return `<button class="drow${i === c.sidx ? ' cur' : ''}" data-gi="${i}"><span class="dt">${i === c.sidx ? '▶ ' : ''}${esc(s.source || label)}<br><small>${esc(sub)}</small></span><span class="dc">${chips}</span></button>`;
+      + (() => {
+        const groups = {};
+        for (const s of c.servers) { const g = srcOf(s); (groups[g] = groups[g] || []).push(s); }
+        return Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length).map(g => {
+          const rows = groups[g].map(s => c.servers.indexOf(s)).map(i => ({ s: c.servers[i], i }))
+            .filter(({ s }) => (qf === 'all' || qOf(s) === qf))
+            .filter(({ s }) => !q || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(q));
+          if (!rows.length) return '';
+          return `<div class="drg"><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>` + rows.map(({ s, i }) => {
+            const chips = qChips(s).map(x => `<span class="tag">${esc(x)}</span>`).join('');
+            const sub = (s.title || s.name || s.url || s.infoHash || '').trim();
+            return `<button class="drow${i === c.sidx ? ' cur' : ''}" data-gi="${i}"><span class="dt">${i === c.sidx ? '▶ ' : ''}${esc(srcOf(s))}<br><small>${esc(sub)}</small></span><span class="dc">${chips}</span></button>`;
+          }).join('');
         }).join('');
-      }).join('');
+      })();
     $('#drclose').onclick = () => dr.hidden = true;
     dr.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { qf = b.dataset.q; draw($('#drq') ? $('#drq').value : ''); });
     const fq = $('#drq'); if (fq) fq.oninput = () => { const val = fq.value; let pos = 0; try { pos = fq.selectionStart; } catch {} draw(val); const nq = $('#drq'); if (nq) { nq.focus(); try { nq.setSelectionRange(pos, pos); } catch {} } };
@@ -1015,7 +1128,7 @@ async function playEpisode(i) {
   const title = ep.title || c.meta.name;
   ploadShow(c.meta.backdrop || c.meta.poster, title, 'Asking every source…');
   try {
-    const live = await collectServers(c.meta, ep.id);
+    const live = await collectServers(c.meta, ep.id, null, ep);
     if (!live.length) return toast('No streams found for this episode.');
     return playFromList(live, 0, title, c.meta, c.eps, i);
   } catch (e) { toast(e.message); }
@@ -1063,33 +1176,18 @@ const extAv = (p) => { const t = p.icon || p.iconUrl || p.logo; return t ? `<spa
 const rowImg = (t) => t ? `<img class="aimg" src="${esc(t)}" loading="lazy" alt="">` : '';
 async function viewExt() {
   await refresh(); const v = $('#view');
-  const tabs = [['hikari', 'Hikari repo'], ['cs', 'CloudStream repo'], ['nuvio', 'Nuvio'], ['stremio', 'Stremio'], ['scraper', 'Universal scraper']];
+  const tabs = [['hikari', 'Jar repos'], ['cs', 'Plugin repos'], ['nuvio', 'Nuvio'], ['stremio', 'Stremio'], ['scraper', 'Universal scraper']];
   v.innerHTML = `<h1>Extensions</h1><div class="tabs">${tabs.map(([k, l]) => `<button data-tab="${k}" class="${extTab === k ? 'on' : ''}">${l}</button>`).join('')}</div><div id="extbody"></div>`;
   v.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { extTab = b.dataset.tab; extOpen = null; views.ext(); });
   const body = $('#extbody');
-  // Engine status line (was removed before — it is the only way to see WHY
-  // an engine never loads providers). Shows running state, count, last error.
-  const engBox = async (kind) => {
-    let st = null; try { st = await api(kind === 'cs' ? 'cs:status' : 'hk:status'); } catch (e) { st = { err: e.message }; }
-    const running = !!(st && st.running), n = (st && st.providers ? st.providers.length : 0);
-    const err = st && (st.err || ((st.errors || []).join('; ')));
-    return `<div class="box engbox"><b>${kind === 'cs' ? 'CloudStream' : 'Hikari'} engine</b> <span class="tag ${running ? '' : 'warn'}">${running ? `running · ${n} provider${n === 1 ? '' : 's'}` : 'not running'}</span>`
-    + (err ? `<p class="mute elog">Last error: ${esc(String(err).slice(0, 500))}</p>` : `<p class="mute">No errors reported. Full log lives in Settings → App log.</p>`)
-    + `<div class="flex" style="margin-top:8px"><button class="btn sm" data-eng="${kind}:start">Start engine</button><button class="btn ghost sm" data-eng="${kind}:stop">Stop</button></div></div>`;
-  };
-  const showEng = (kind) => { engBox(kind).then(h => { if (tab === 'ext' && $('#extbody') === body) { body.insertAdjacentHTML('afterbegin', h); bindEng(); } }).catch(() => {}); };
-  const bindEng = () => { body.querySelectorAll('[data-eng]').forEach(b => b.onclick = guard(async () => { const [k, op] = b.dataset.eng.split(':'); b.textContent = '…';
-    if (op === 'start') { await api(k === 'cs' ? 'cs:start' : 'hk:start'); toast('Engine started'); } else { await api(k === 'cs' ? 'cs:stop' : 'hk:stop'); toast('Engine stopped'); }
-    await refresh(); views.ext(); })); };
   const bindAdds = () => {
     const adds = { 'x-st': 'stremio:add', 'x-nu': 'nuvio:add', 'x-hi': 'hk:add', 'x-cs': 'cs3:add' };
     body.querySelectorAll('[data-add]').forEach(b => b.onclick = guard(async () => { const val = $('#' + b.dataset.add).value.trim(); if (!val) return; b.textContent = '…'; await api(adds[b.dataset.add], val); toast('Added'); views.ext(); }));
   };
   if (extTab === 'hikari') {
     if (!extOpen) {
-      body.innerHTML = `${addBox('x-hi', 'Hikari repo', 'https://github.com/owner/repo  or  …/repo-desktop.json', 'Add repo', 'Official .jar extensions for Hikari Desktop.')}
-      <div class="repogrid">${(S.hikari || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'HIKARI', r.url, r.icon)).join('') || '<div class="empty">No repos yet.</div>'}</div>`;
-      showEng('hk');
+      body.innerHTML = `${addBox('x-hi', 'Extension repo', 'https://github.com/owner/repo  or  …/repo-desktop.json', 'Add repo', 'Official .jar extensions.')}
+      <div class="repogrid">${(S.hikari || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, '', r.url, r.icon)).join('') || '<div class="empty">No repos yet.</div>'}</div>`;
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'hikari', b.dataset.rmrepo); views.ext(); }));
@@ -1098,15 +1196,13 @@ async function viewExt() {
       if (!r) { extOpen = null; return views.ext(); }
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
       <div class="extgrid">${r.plugins.map(p => `<div class="extcard">${extAv(p)}<div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc((p.tvTypes || []).join(' · '))}</div></div><button class="btn sm ${p.installed ? 'ghost' : ''}" data-hi="${p.installed ? 'hk:uninstall' : 'hk:install'}" data-r="${esc(r.url)}" data-n="${esc(p.name)}">${p.installed ? 'Uninstall' : 'Install'}</button></div>`).join('')}</div>`;
-      showEng('hk');
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-hi]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; try { await api(b.dataset.hi, b.dataset.r, b.dataset.n); } finally { await refresh(); views.ext(); } }));
     }
   } else if (extTab === 'cs') {
     if (!extOpen) {
-      body.innerHTML = `${addBox('x-cs', 'CloudStream repo', 'https://raw.githubusercontent.com/…/repo.json', 'Add repo', 'Paste a repo link, open it, then click Install. No downloads, no setup — the engine is built in.')}
-      <div class="repogrid">${(S.cs3 || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, 'CLOUDSTREAM', r.url, r.icon)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
-      showEng('cs');
+      body.innerHTML = `${addBox('x-cs', 'Plugin repo', 'https://raw.githubusercontent.com/…/repo.json', 'Add repo', 'Paste a repo link, open it, then click Install.')}
+      <div class="repogrid">${(S.cs3 || []).map(r => repoCard(r.name, r.url, `${r.plugins.length} plugins`, '', r.url, r.icon)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'cs3', b.dataset.rmrepo); views.ext(); }));
@@ -1116,14 +1212,13 @@ async function viewExt() {
       const inst = (S.csProviders || []).map(p => p.name);
       body.innerHTML = `<button class="btn ghost sm" id="backrepo">← All repos</button><h2>${esc(r.name)}</h2>
       <div class="extgrid">${r.plugins.map(p => { const on = p.installed || inst.includes(p.name); return `<div class="extcard">${extAv(p)}<div class="sp"><div class="en">${esc(p.name)} <span class="tag">v${esc(p.version || '?')}</span></div><div class="em">${esc(p.description || '')}</div></div><button class="btn sm ${on ? 'ghost' : ''}" data-cs="${esc(r.url)}" data-n="${esc(p.name)}">${on ? 'Uninstall' : 'Install'}</button></div>`; }).join('')}</div>`;
-      showEng('cs');
       $('#backrepo').onclick = () => { extOpen = null; views.ext(); };
       body.querySelectorAll('[data-cs]').forEach(b => b.onclick = guard(async () => { b.textContent = '…'; await api('cs3:install', b.dataset.cs, b.dataset.n); toast('Installed'); await refresh(); views.ext(); }));
     }
   } else if (extTab === 'nuvio') {
     if (!extOpen) {
       body.innerHTML = `${addBox('x-nu', 'Nuvio scraper repos', 'https://github.com/owner/repo', 'Add repo', 'Repo with a manifest.json listing JS scrapers. TMDB key is built in.')}
-      <div class="repogrid">${(S.nuvio || []).map(r => repoCard(r.name, r.base, `${(r.scrapers || []).length} scrapers`, 'NUVIO', r.base, r.icon)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
+      <div class="repogrid">${(S.nuvio || []).map(r => repoCard(r.name, r.base, `${(r.scrapers || []).length} scrapers`, '', r.base, r.icon)).join('') || '<div class="empty">No repos yet. Paste a repo link above.</div>'}</div>`;
       bindAdds();
       body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { extOpen = b.dataset.open; views.ext(); });
       body.querySelectorAll('[data-rmrepo]').forEach(b => b.onclick = guard(async () => { await api('remove', 'nuvio', b.dataset.rmrepo); views.ext(); }));
@@ -1142,7 +1237,7 @@ async function viewExt() {
     bindAdds();
     body.querySelectorAll('[data-rm]').forEach(b => b.onclick = guard(async () => { await api('remove', b.dataset.rm, b.dataset.k); views.ext(); }));
   } else {
-    body.innerHTML = `${addBox('x-hi2', 'Hikari universal scrapers', '{ "name": "MySite", "baseUrl": "https://…", "search": {…} }', 'Add scraper', 'Paste a JSON config (HTML selector mode or JSON-API mode).', true)}
+    body.innerHTML = `${addBox('x-hi2', 'Universal scrapers', '{ "name": "MySite", "baseUrl": "https://…", "search": {…} }', 'Add scraper', 'Paste a JSON config (HTML selector mode or JSON-API mode).', true)}
     <div class="box">${S.scrapers.map(s => `<div class="item"><b class="sp">${esc(s.name)}</b><span class="tag">${s.api ? 'JSON-API' : 'HTML'}</span><button class="btn ghost sm" data-rm="scraper" data-k="${esc(s.name)}">Remove</button></div>`).join('') || '<span class="mute">None added.</span>'}</div>`;
     body.querySelector('[data-add]').onclick = guard(async () => { const val = $('#x-hi2').value.trim(); if (!val) return; await api('hikari:add', val); toast('Added'); views.ext(); });
     body.querySelectorAll('[data-rm]').forEach(b => b.onclick = guard(async () => { await api('remove', b.dataset.rm, b.dataset.k); views.ext(); }));
