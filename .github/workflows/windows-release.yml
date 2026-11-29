@@ -111,14 +111,16 @@ jobs:
       - name: Exfiltrate build log on failure
         if: failure()
         run: |
-          if (-not (Test-Path build-win.log)) { Write-Host 'no build-win.log to exfiltrate'; exit 0 }
           git config user.name "ci-log"
           git config user.email "ci-log@local"
           git checkout --orphan ci-logs 2>$null
           git rm -rf . 2>$null | Out-Null
-          Copy-Item build-win.log ./ -ErrorAction SilentlyContinue
-          git add build-win.log
-          git commit -m "build log" 2>$null
+          if (Test-Path build-win.log) { Copy-Item build-win.log ./ }
+          if (Test-Path hikari-runner/hikari-build.log) { Copy-Item hikari-runner/hikari-build.log ./hikari-build.log }
+          git add -A
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) { Write-Host 'nothing to exfiltrate'; exit 0 }
+          git commit -m "build log"
           git push origin ci-logs --force
       - name: List dist
         if: always()
