@@ -225,11 +225,6 @@ async function viewHome() {
     armPoll();
     return;
   }
-  // One load at a time: a second request queues behind the running one instead
-  // of wiping its DOM mid-flight (that wipe-and-discard loop was the freeze).
-  if (homeLoading) { homeQueued = true; return; }
-  homeLoading = true;
-  setTimeout(() => { try { if (homeLoading) { homeLoading = false; if (homeQueued && tab === 'home') { homeQueued = false; views.home(); } } } catch {} }, 120000); // failsafe
   v.onscroll = null;
   try { clearInterval(homePoll); } catch {} homePoll = null;
   // Pull fresh live-engine state every time (engines finish starting in the
@@ -323,18 +318,12 @@ async function viewHome() {
     return `<div class="rowhead"><h2><span class="racc"></span>${main}</h2>${tag ? `<span class="provtag">${esc(tag)}</span>` : ''}<span class="sp"></span>${btn}<button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button></div>`;
   };
   const bindNav = (root) => root.querySelectorAll('[data-rnav]').forEach(b => b.onclick = () => { const row = b.closest('.rowhead').nextElementSibling; if (row && row.scrollBy) row.scrollBy({ left: row.clientWidth * 0.8 * +b.dataset.rnav, behavior: 'smooth' }); });
-  // Feed generation: switching provider/tab bumps it so late responses from a
-  // previous load can never paint into (or freeze) the new view.
-  const fgen = ++window.__feedGen;
-  const feedOk = () => tab === 'home' && fgen === window.__feedGen;
-  let feedMore = false;
-  const paintRows = () => { try { rows.innerHTML = html + (feedMore ? '<div class="empty">Loading more…</div>' : ''); } catch {} };
   const push = (title, items, loader) => {
-    if (!(items && items.length) || !feedOk()) return;
+    if (!(items && items.length)) return;
     heroSlide(items.find(x => x.background) || items[0]);
     let btn = '';
     if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(title.replace(/<[^>]*>/g, '')); btn = `<button class="shall" data-showall="${idx}">Show all</button>`; }
-    html += `${rowHead(title, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`; paintRows(); bindCards(rows); bindShowAll(rows); bindNav(rows);
+    html += `${rowHead(title, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows); bindNav(rows);
   };
   const bindShowAll = (root) => root.querySelectorAll('[data-showall]').forEach(b => b.onclick = () => openShowAll(rowTitles[+b.dataset.showall] || 'All', rowLoaders[+b.dataset.showall]));
   // Full-page catalogue browser with unlimited pagination (a real screen with a
@@ -388,7 +377,7 @@ async function viewHome() {
     views.home();
   }));
   const pushLive = (titleHtml, items, loader, pendKey, rowKey, cached) => {
-    if (!(items && items.length) || tab !== 'home' || fgen !== window.__feedGen || !document.body.contains(rows)) return;
+    if (!(items && items.length) || tab !== 'home' || !document.body.contains(rows)) return;
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
     const rk = rowKeyFor(rowKey);
     let btn = '';
@@ -400,7 +389,7 @@ async function viewHome() {
     bindCards(rows); bindShowAll(rows); bindRetry(rows); bindNav(rows);
   };
   const feedFailLive = (pendKey, rowKey, titleHtml, msg) => {
-    if (tab !== 'home' || fgen !== window.__feedGen || !document.body.contains(rows)) return;
+    if (tab !== 'home' || !document.body.contains(rows)) return;
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
     if (rows.querySelector(`[data-prow="${CSS.escape(pendKey)}"]`)) return; // already showing something (cache) for this provider
     rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}</div></div>`);
@@ -410,17 +399,16 @@ async function viewHome() {
   const live = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' timed out')), ms))]);
   if (sel === 'all' || multiOn()) {
     // Stremio: paint last session's rows instantly, refresh live behind.
-    // Every catalogue the addon offers gets a shelf — no artificial caps.
-    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired))) {
+    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
       const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
       try { const cached = await api('cache:get', stKey(a, c)).catch(() => null); if (cached && cached.metas && cached.metas.length) pushLive(title, mapStrem(a, c, cached), stLoader(a, c), 'st:none', rk, true); } catch {}
       if (tab !== 'home') return;
     }
     html += pendingEngineHtml(); rows.innerHTML = html; bindShowAll(rows); bindRetry(rows);
     // Stremio live refresh (cache already on screen).
-    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired))) {
+    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
       const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
-      live(stLoader(a, c)(1), 12000, a.manifest.name).then(items => { if (items && items.length) pushLive(title, items, stLoader(a, c), 'st:none', rk, false); }).catch(() => {});
+      live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => { if (items && items.length) pushLive(title, items, stLoader(a, c), 'st:none', rk, false); }).catch(() => {});
     }
     // Engine rows: cached instantly, live in parallel with a hard cap each.
     // One slow/dead provider can no longer stall the rest.
@@ -436,101 +424,82 @@ async function viewHome() {
         const title0 = `${esc(p.name)}`;
         try {
           try { const cached = await api('cache:get', ckey).catch(() => null);
-            for (const r of ((cached || []).filter(r => r.items && r.items.length)).slice(0, 3))
+            for (const r of ((cached || []).filter(r => r.items && r.items.length)).slice(0, 2))
               pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, true);
           } catch {}
           if (tab !== 'home') return;
-          const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 12000, p.name);
+          const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
           if (tab !== 'home') return;
-          for (const r of (rs || []).filter(r => r.items.length).slice(0, 3)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, false);
+          for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, false);
         } catch (e) { feedFailLive(pend, 'csrow:' + ckey, title0, (e && e.message) || e); }
       } else {
         const p = (S.hkProviders || []).find(x => x.id === f.id);
         if (!p || !(p.catalogs || []).length) return;
-        // First two catalogues get shelves in mixed feed (the rest are one tap away in single-provider view).
-        for (const cat of (p.catalogs || []).slice(0, 2)) {
-          const ckey = `hk:${p.id}|${cat.id}|1`;
-          const title = `${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`;
-          try {
-            try { const cached = await api('cache:get', ckey).catch(() => null);
-              if (cached && cached.length) pushLive(title, cached, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, true);
-            } catch {}
-            if (tab !== 'home') return;
-            const items = await live(api('hk:catalog', p.id, cat.id, 1), 12000, p.name);
-            if (tab !== 'home') return;
-            pushLive(title, items, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, false);
-          } catch (e) { feedFailLive(pend, 'hkrow:' + ckey, title, (e && e.message) || e); }
-        }
+        const cat = p.catalogs[0], ckey = `hk:${p.id}|${cat.id}|1`;
+        const title = `${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`;
+        try {
+          try { const cached = await api('cache:get', ckey).catch(() => null);
+            if (cached && cached.length) pushLive(title, cached, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, true);
+          } catch {}
+          if (tab !== 'home') return;
+          const items = await live(api('hk:catalog', p.id, cat.id, 1), 25000, p.name);
+          if (tab !== 'home') return;
+          pushLive(title, items, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, false);
+        } catch (e) { feedFailLive(pend, 'hkrow:' + ckey, title, (e && e.message) || e); }
       }
     })()));
   } else {
     const { kind, id } = PSPLIT(sel);
-    // Progressive catalogue load: every request fires at once and each shelf
-    // paints the moment it lands (max 7 rows per provider). Nothing waits for
-    // the slowest request, and the feed generation drops late responses.
-    let painted = 0;
-    const MAXR = 7;
-    feedMore = true; paintRows();
-    const paint1 = (title, items, loader) => { if (!feedOk() || painted >= MAXR || !(items && items.length)) return; push(title, items, loader); painted++; showHero(); };
-    const finishFeed = (label, retry) => { feedMore = false; if (!feedOk()) return; paintRows(); showHero(); if (!painted) rows.innerHTML = `<div class="empty">Couldn't load ${esc(label)}</div>` + (retry ? `<div style="text-align:center"><button class="btn sm" data-retryeng="${retry}">Retry</button></div>` : ''); };
     if (kind === 'st') {
       const a = (S.addons || []).find(x => x.base === id);
-      if (a) {
-        const jobs = (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).map(c => live(stLoader(a, c)(1), 12000, a.manifest.name).then(items => paint1(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c))).catch(() => {}));
-        await Promise.allSettled(jobs);
-        finishFeed(a.manifest.name || 'addon', '');
-      } else {
-        feedMore = false;
-        rows.innerHTML = '<div class="empty">That addon is no longer installed — pick another one.</div>';
+      if (a) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 6)) {
+        try { const items = await stLoader(a, c)(1); if (!items.length) continue;
+          push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c)); showHero(); } catch {}
+        if (tab !== 'home') return;
       }
     } else if (kind === 'nv') {
       // Nuvio providers get TMDB catalogue shelves (like Hikari Android); streams resolve via the scrapers.
       const prov = installedProviders().find(p => PKEY(p.kind, p.id) === sel);
       try {
         const defs = await api('nuvio:rows');
-        const jobs = (defs || []).map(def => live(api('nuvio:catalog', def.id, 1), 12000, 'Nuvio').then(items => paint1(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, (items || []).map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })))).catch(() => {}));
-        await Promise.allSettled(jobs);
-        finishFeed((prov && prov.name) || 'Nuvio', '');
-      } catch (e) { finishFeed((prov && prov.name) || 'Nuvio', ''); }
+        for (const def of (defs || []).slice(0, 6)) {
+          try { const items = await api('nuvio:catalog', def.id, 1); if (!items.length) continue;
+            push(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, items.map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' }))); showHero(); } catch {}
+          if (tab !== 'home') return;
+        }
+      } catch {}
     } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
       if (p && p.hasMainPage) {
-        const jobs = (p.mainPage || []).map(mp => live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 12000, p.name).then(rs => { if (!feedOk()) return; for (const r of ((rs || []).filter(r => r.items && r.items.length)).slice(0, 4)) { if (painted >= MAXR || !feedOk()) return; paint1(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } }).catch(() => {}));
-        await Promise.allSettled(jobs);
-        finishFeed(p.name, 'cs');
+        for (const mp of (p.mainPage || []).slice(0, 3)) {
+          try { const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
+            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
+          if (tab !== 'home') return;
+        }
       } else {
-        feedMore = false;
-        const fail = csFailFor(id);
-        rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`
-          : (S.csRunning ? `<div class="empty">Couldn't load ${esc(id)} — no catalogue from this provider.</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`
-            : `<div class="empty">Engine starting… rows fill in automatically.</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`);
+        rows.innerHTML = `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
       }
     } else if (kind === 'hk') {
       const liveP = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
       if (liveP) {
-        const jobs = (liveP.catalogs || []).map(cat => live(api('hk:catalog', liveP.id, cat.id, 1), 12000, liveP.name).then(items => { try { paint1(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, items, async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch {} }).catch(() => {}));
-        await Promise.allSettled(jobs);
-        finishFeed(liveP.name, 'hk');
+        for (const cat of (liveP.catalogs || []).slice(0, 6)) {
+          try { push(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, await live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name), async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(liveP.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`; }
+          if (tab !== 'home') return;
+        }
       } else {
-        feedMore = false;
         const fail = hkFailFor(id);
         rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
-          : (S.hkRunning ? `<div class="empty">Couldn't load ${esc(id)} — no catalogue from this provider.</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
-            : `<div class="empty">Engine starting… rows fill in automatically.</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`);
+          : `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`;
       }
     } else {
       rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
     }
   }
-  if (feedOk()) {
-    showHero();
-    bindRetry(rows);
-    if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
-  }
+  showHero();
+  bindRetry(rows);
+  if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
   // Engines boot async (JVM cold start) — re-check while on home and fill in
   // catalogue rows the moment they go live, preserving scroll position.
   armPoll();
-  homeLoading = false;
-  if (homeQueued && tab === 'home') { homeQueued = false; try { views.home(); } catch {} }
 }
 // Home live-update poll, callable from both the full load and the stash-restore path.
 function armPoll() {
@@ -539,7 +508,6 @@ function armPoll() {
   try { clearInterval(homePoll); } catch {}
   homePoll = setInterval(async () => {
     if (tab !== 'home') { try { clearInterval(homePoll); } catch {} homePoll = null; return; }
-    if (homeLoading) return; // a load is in flight — never wipe it mid-flight
     try {
       const a = await api('cs:status').catch(() => null), b = await api('hk:status').catch(() => null);
       if (a && a.providers) S.csProviders = a.providers;
@@ -1836,7 +1804,7 @@ async function viewSettings() {
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
 // ---------- home DOM stash: leaving home parks the live DOM; coming back
 // restores it instantly instead of reloading every catalogue ----------
-let homeAlive = null, homeLoading = false, homeQueued = false;
+let homeAlive = null;
 const homeKey = () => 'home:' + selProv() + '|' + (multiOn() ? '1' : '0') + '|' + JSON.stringify((S.settings && S.settings.feedOrder) || []) + '|' + JSON.stringify((S.settings && S.settings.feedOff) || []);
 const homeSig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), !!S.csRunning, !!S.hkRunning]);
 const stashHome = () => {
