@@ -224,6 +224,7 @@ h2{font-size:19px;font-weight:700;letter-spacing:-.02em;margin:30px 0 14px}
 .hnav{position:absolute;bottom:20px;right:var(--vpx);display:flex;gap:8px;z-index:2}
 .hnav button{width:36px;height:36px;border-radius:50%;background:#0009;border:1px solid #ffffff33;color:#fff;cursor:pointer;font-size:16px}
 .hnav button:hover{background:#fff;color:#000}
+.hfeat .provpill.overhero{position:absolute!important;top:16px;right:var(--vpx);z-index:5;margin:0;box-shadow:0 8px 30px #000a}
 /* Row headers */
 .racc{display:inline-block;width:4px;height:22px;border-radius:4px;background:linear-gradient(var(--acc),var(--acc2));margin-right:10px;vertical-align:-4px}
 .rowhead h2{display:flex;align-items:center}

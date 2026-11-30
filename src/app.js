@@ -301,6 +301,9 @@ async function viewHome() {
     } catch { return; }
     $('#hprev').onclick = () => { heroStop(); paintHero(hi - 1); heroStart(); };
     $('#hnext').onclick = () => { heroStop(); paintHero(hi + 1); heroStart(); };
+    // Provider pill lives ON the hero image (top-right, above everything) —
+    // the full-bleed hero slides up behind the header row, burying the old spot.
+    try { const pp = $('#provpill'); if (pp && !heroEl.contains(pp)) { pp.classList.add('overhero'); heroEl.appendChild(pp); } } catch {}
     heroStart();
     paintHero(0);
   };
@@ -1390,12 +1393,20 @@ window.openPlayerServers = () => {
   };
   draw();
 };
-// Player episodes: backfill TMDB stills so every episode shows its own
-// thumbnail (not the same provider image on all) — same source detail uses.
+// Player episodes: every row shows its own TMDB still — provider art is often
+// the same show poster on every episode, so duplicates are dropped first and
+// TMDB wins for every episode number it knows (same rule detail uses).
 let epImgFilling = null;
+const epStillCache = {};
 async function ensurePlayerEpImages() {
-  const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length || c.epImgDone) return;
-  if (c.eps.every(e => e.image)) { c.epImgDone = true; return; }
+  const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return;
+  try {
+    if (c.eps.length > 1) {
+      const imgs = c.eps.map(e => e.image || '');
+      if (imgs[0] && imgs.every(u => u === imgs[0])) c.eps.forEach(e => { e.image = null; });
+    }
+  } catch {}
+  if (c.epImgDone) return;
   if (epImgFilling) { try { await epImgFilling; } catch {} return; }
   epImgFilling = (async () => {
     const cc = window.__playerCtx; if (!cc || !cc.eps) return;
@@ -1403,15 +1414,20 @@ async function ensurePlayerEpImages() {
     if (!tid && cc.meta.name) { try { const f = await api('meta:full', cc.meta.name, cc.meta.type === 'movie' ? 'movie' : 'series', cc.meta.year); tid = f && (f.id || (f.meta && f.meta.tmdb)); } catch {} }
     if (!tid) return;
     let sn = 1; for (const e of cc.eps) { const m = String(e.title || '').match(/S(\d+)\s*E/i) || String(e.id || '').match(/:(\d+):/); if (m) { sn = +m[1]; break; } }
-    let list = null;
-    try { list = await api('meta:season', +tid, sn); } catch {}
-    if (!list || !list.length) return;
-    const byN = {}; for (const e of list) if (e && e.n != null && e.still) byN[e.n] = e.still;
-    cc.eps.forEach((e, i) => { if (!e.image) { const st = byN[epNumOf(e, i)]; if (st) e.image = st; } });
+    const ck = tid + ':' + sn;
+    let byN = epStillCache[ck];
+    if (!byN) {
+      let list = null;
+      try { list = await api('meta:season', +tid, sn); } catch {}
+      if (!list || !list.length) return;
+      byN = epStillCache[ck] = {};
+      for (const e of list) if (e && e.n != null && e.still) byN[e.n] = e.still;
+    }
+    cc.eps.forEach((e, i) => { const st = byN[epNumOf(e, i)]; if (st) e.image = st; });
     cc.epImgDone = true;
     try {
       const dr = $('#drawer');
-      if (dr && !dr.hidden && dr.dataset.k === 'Episodes' && window.__playerCtx === cc) dr.querySelectorAll('.eprow').forEach(row => { const e = cc.eps[+row.dataset.ep]; if (e && e.image) { const t = row.querySelector('.epthumb'); if (t) t.style.backgroundImage = `url('${e.image}')`; } });
+      if (dr && !dr.hidden && dr.dataset.k === 'Episodes' && window.__playerCtx === cc) dr.querySelectorAll('.eprow').forEach(row => { const e = cc.eps[+row.dataset.ep]; const t = row.querySelector('.epthumb'); if (t) t.style.backgroundImage = e && e.image ? `url('${e.image}')` : 'none'; });
     } catch {}
   })();
   try { await epImgFilling; } catch {} finally { epImgFilling = null; }
@@ -1426,7 +1442,7 @@ window.openPlayerEpisodes = () => {
   dr.innerHTML = `<div class="drhead"><div><h3>Episodes</h3><small>${c.eps.length} episodes · now playing ${curNo}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
     + `<div class="drlist">` + c.eps.map((e, i) => {
       const n = epNumOf(e, i);
-      const img = e.image || c.meta.backdrop || c.meta.poster || '';
+      const img = e.image || '';
       const cur = i === c.epIdx;
       return `<button class="eprow${cur ? ' cur' : ''}" data-ep="${i}"><span class="epnum">${cur ? '▶' : n}</span><span class="epthumb" style="background-image:url('${esc(img)}')"></span><span class="ept"><b>${esc(e.title || ('Episode ' + n))}</b><small>${cur ? 'Episode ' + n + ' · Now playing' : 'Episode ' + n}</small></span></button>`;
     }).join('') + `</div>`;
