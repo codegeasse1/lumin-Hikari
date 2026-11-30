@@ -31,6 +31,7 @@ views.home = async () => {
   const hg = window.__homeGen = (window.__homeGen || 0) + 1;
   await origHome(); if (hg !== window.__homeGen || tab !== 'home') return; // stale render — never touch the new tree
   const v = $('#view'); if (!v || !document.body.contains(v) || !v.querySelector('.homebar')) return; // view was replaced — never inject home blocks elsewhere
+  try { v.querySelectorAll('#cwblock').forEach(n => n.remove()); } catch {} // homePoll re-renders home — never stack duplicate blocks
   const cw = LS.get('hikari:cw', []), fav = LS.get('hikari:fav', []);
   const cwx = (m) => `${esc((m.src || '') + '|' + m.id)}`;
   const sect = (t, items, prog, key) => items.length ? `<div class="rowhead"><h2><span class="racc"></span>${t}</h2><span class="sp"></span>${key === 'cw' ? '<button class="shall" id="cwclear">Clear all</button><button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button>' : ''}</div><div class="row cwrow">${items.map(x => {
@@ -43,11 +44,14 @@ views.home = async () => {
   if (!pre.innerHTML) return;
   pre.querySelectorAll('[data-rnav]').forEach(b => b.onclick = () => { const row = b.closest('.rowhead').nextElementSibling; if (row && row.scrollBy) row.scrollBy({ left: row.clientWidth * 0.8 * +b.dataset.rnav, behavior: 'smooth' }); });
   if (!pre.innerHTML) return;
-  const feat = v.querySelector('.feat');
+  const feat = v.querySelector('#hfeat') || v.querySelector('.feat');
+  const rowsEl = v.querySelector('#rows');
+  // Continue watching + My list ALWAYS go below the hero — never above it.
   // insertBefore with a detached sibling or undefined reference throws — fall back to append.
   try {
-    if (feat && feat.nextSibling && feat.nextSibling.parentNode === v) v.insertBefore(pre, feat.nextSibling);
-    else v.insertBefore(pre, v.children[1] || null);
+    if (feat && feat.parentNode === v) v.insertBefore(pre, feat.nextSibling);
+    else if (rowsEl && rowsEl.parentNode === v) v.insertBefore(pre, rowsEl);
+    else v.appendChild(pre);
   } catch { try { v.appendChild(pre); } catch {} }
   bindCards(pre);
   const cc = pre.querySelector('#cwclear');
