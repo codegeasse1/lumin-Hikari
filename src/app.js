@@ -5,7 +5,10 @@ const toast = (m) => { const t = $('#toast'); t.textContent = m; t.className = '
 const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message); } };
 const refresh = async () => { S = await api('store:get'); };
 
-const card = (m) => `<div class="card" tabindex="0" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
+const card = (m) => `<div class="card" tabindex="0" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"><span class="cbadge">${esc((m.type || '').toLowerCase() === 'series' ? 'SERIES' : 'MOVIE')}</span></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
+const favList = () => { try { return JSON.parse(localStorage.getItem('lumen:fav')) || []; } catch { return []; } };
+const isFav = (m) => favList().some(x => String(x.id) === String(m.id));
+const toggleFav = (m) => { let f = favList(); f = isFav(m) ? f.filter(x => String(x.id) !== String(m.id)) : [{ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }, ...f]; localStorage.setItem('lumen:fav', JSON.stringify(f)); };
 const bindCards = (root) => root.querySelectorAll('.card').forEach(c => { c.onclick = () => openDetail(JSON.parse(c.dataset.m)); c.onkeydown = (e) => { if (e.key === 'Enter') openDetail(JSON.parse(c.dataset.m)); }; });
 
 // ---------- providers / feed ----------
@@ -202,15 +205,68 @@ async function viewHome() {
   const selName = sel === 'all' ? 'All' : ((provs.find(p => PKEY(p.kind, p.id) === sel) || {}).name || 'All');
   v.innerHTML = `<div class="homebar"><h1>Discover</h1><button class="provpill" id="provpill"><span class="dot"></span>${esc(selName)} ▾</button></div><div id="rows"><div class="empty">Loading…</div></div>`;
   $('#provpill').onclick = openProvDialog;
-  const rows = $('#rows'); let html = '', hero = null, heroItem = null;
+  const rows = $('#rows'); let html = '';
   const rowLoaders = [];
   const rowTitles = [];
+  // Hero carousel: first row items feed up to 8 slides.
+  const heroCands = []; let hi = 0;
+  const heroMeta = async (item) => {
+    if (item.__full) return item.__full;
+    try {
+      const type = item.type === 'movie' ? 'movie' : 'series';
+      item.__full = await api('meta:full', item.name, type, item.year, null, item.tmdb || null);
+    } catch {}
+    return item.__full;
+  };
+  const paintDots = () => { const d = $('#hdots'); if (!d) return; d.innerHTML = heroCands.map((_, i) => `<button class="${i === hi ? 'on' : ''}" data-h="${i}"></button>`).join(''); d.querySelectorAll('button').forEach(b => b.onclick = () => { heroStop(); paintHero(+b.dataset.h); heroStart(); }); };
+  const heroStart = () => { heroStop(); try { window.__heroT = setInterval(() => { if (tab !== 'home' || !$('#hfeat')) return heroStop(); paintHero(hi + 1); }, 15000); } catch {} };
+  const heroStop = () => { try { clearInterval(window.__heroT); } catch {} window.__heroT = null; };
+  const paintHero = async (i) => {
+    if (!heroCands.length || tab !== 'home') return;
+    hi = (i + heroCands.length) % heroCands.length;
+    const item = heroCands[hi], el = $('#hfeat');
+    if (!el || !document.body.contains(el)) return;
+    const full = await heroMeta(item);
+    if (tab !== 'home' || heroCands[hi] !== item || !document.body.contains(el)) return;
+    const bg = (full && (full.meta.backdrop || (full.slides || [])[0])) || item.background || item.poster || '';
+    el.querySelector('.hbg').style.backgroundImage = bg ? `url('${bg}')` : 'none';
+    const meta = full ? [full.meta.rating ? '★ ' + Number(full.meta.rating).toFixed(1) : '', full.meta.year || item.year || '', full.meta.runtime ? fmtMin(full.meta.runtime) : '', ...((full.meta.genres || []).slice(0, 3))].filter(Boolean).join(' · ') : [item.year || item.releaseInfo || ''].filter(Boolean).join(' · ');
+    el.querySelector('.hbody').innerHTML = `<div class="hpills"><span class="hp feat">FEATURED</span><span class="hp type">${esc((item.type || '').toUpperCase() || 'TITLE')}</span></div><h1>${esc(item.name)}</h1>${meta ? `<div class="hmeta">${esc(meta)}</div>` : ''}<p class="hdesc">${esc((full && full.meta.overview) || item.description || '')}</p><div class="hbtns"><button class="hplay" id="hplay">▶ Play</button><button class="hmore" id="hmore">ⓘ More info</button><button class="hadd" id="hadd">${isFav(item) ? '✓' : '+'}</button></div>`;
+    $('#hplay').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
+    $('#hmore').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
+    $('#hadd').onclick = () => { toggleFav(item); const b = $('#hadd'); if (b) b.textContent = isFav(item) ? '✓' : '+'; toast(isFav(item) ? 'Added to My list' : 'Removed from My list'); };
+    paintDots();
+  };
+  const buildHero = () => {
+    if (!heroCands.length || $('#hfeat') || tab !== 'home') return;
+    const shell = document.createElement('div');
+    shell.innerHTML = `<div class="hfeat" id="hfeat"><div class="hbg"></div><div class="hshade"></div><div class="hfflag"><span class="fdot"></span>DISCOVER</div><div class="hbody"></div><div class="hdots" id="hdots"></div><div class="hnav"><button id="hprev">‹</button><button id="hnext">›</button></div></div>`;
+    $('#view').insertBefore(shell.firstChild, $('#rows'));
+    $('#hprev').onclick = () => { heroStop(); paintHero(hi - 1); heroStart(); };
+    $('#hnext').onclick = () => { heroStop(); paintHero(hi + 1); heroStart(); };
+    heroStart();
+    paintHero(0);
+  };
+  const heroSlide = (item) => {
+    if (!item || tab !== 'home') return;
+    if (heroCands.some(h => String(h.id) === String(item.id) && (h.src || '') === (item.src || ''))) return;
+    if (heroCands.length < 8) { heroCands.push(item); if (heroCands.length === 1) buildHero(); else paintDots(); }
+    enrichHero(item);
+  };
+  async function enrichHero(item) { try { await heroMeta(item); if (tab === 'home' && heroCands[hi] === item) paintHero(hi); } catch {} }
+  const showHero = () => buildHero();
+  const rowHead = (titleHtml, btn) => {
+    const m = String(titleHtml).match(/^(.*?)<span class="mute">(.*?)<\/span>\s*$/);
+    const main = m ? m[1].trim() : titleHtml, tag = m ? m[2].replace(/^·\s*/, '').trim() : '';
+    return `<div class="rowhead"><h2><span class="racc"></span>${main}</h2>${tag ? `<span class="provtag">${esc(tag)}</span>` : ''}<span class="sp"></span>${btn}<button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button></div>`;
+  };
+  const bindNav = (root) => root.querySelectorAll('[data-rnav]').forEach(b => b.onclick = () => { const row = b.closest('.rowhead').nextElementSibling; if (row && row.scrollBy) row.scrollBy({ left: row.clientWidth * 0.8 * +b.dataset.rnav, behavior: 'smooth' }); });
   const push = (title, items, loader) => {
     if (!(items && items.length)) return;
-    if (!hero) { hero = items.find(x => x.background) || items[0]; heroItem = hero; }
+    heroSlide(items.find(x => x.background) || items[0]);
     let btn = '';
-    if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(title.replace(/<[^>]*>/g, '')); btn = `<button class="btn sm ghost" data-showall="${idx}">Show all</button>`; }
-    html += `<div class="rowhead"><h2>${title}</h2><span class="sp"></span>${btn}</div><div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows);
+    if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(title.replace(/<[^>]*>/g, '')); btn = `<button class="shall" data-showall="${idx}">Show all</button>`; }
+    html += `${rowHead(title, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows); bindNav(rows);
   };
   const bindShowAll = (root) => root.querySelectorAll('[data-showall]').forEach(b => b.onclick = () => openShowAll(rowTitles[+b.dataset.showall] || 'All', rowLoaders[+b.dataset.showall]));
   // Full-page catalogue browser with unlimited pagination (a real screen with a
@@ -239,15 +295,6 @@ async function viewHome() {
     v.onscroll = () => { if (v.scrollHeight - v.scrollTop - v.clientHeight < 900) more(); };
     await more(); await more();
   }
-  const showHero = () => {
-    if (!hero || $('.feat')) return;
-    const bg = hero.background || hero.poster;
-    if (!bg) return;
-    const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${bg}')`;
-    f.innerHTML = `<div><span class="tag">${esc(hero.provider || 'Featured')}</span><h1>${esc(hero.name)}</h1><p>${esc(hero.description || '')}</p><button class="btn">▶ Watch Now</button></div>`;
-    f.querySelector('button').onclick = () => openDetail({ id: hero.id, type: hero.type, name: hero.name, poster: hero.poster, base: hero.base, src: hero.src });
-    $('#view').insertBefore(f, $('#rows'));
-  };
   const strem = (S.addons || []).filter(a => (a.manifest.catalogs || []).length);
   // Stremio row loader with skip-based pages for Show-all.
   // NOTE: catalog metas carry no `type` — inject the catalog's type here,
@@ -278,17 +325,17 @@ async function viewHome() {
     const rk = rowKeyFor(rowKey);
     let btn = '';
     if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(titleHtml.replace(/<[^>]*>/g, '')); btn = `<button class="btn sm ghost" data-showall="${idx}">Show all</button>`; }
-    const wrap = `<div class="rowhead"><h2>${titleHtml}${cached ? ' <span class="mute">· cached</span>' : ''}</h2><span class="sp"></span>${btn}</div><div class="row">${items.slice(0, 30).map(card).join('')}</div>`;
+    const wrap = `${rowHead(titleHtml, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`;
     const ex = rows.querySelector(`[data-rowwrap="${rk}"]`);
     if (ex) ex.innerHTML = wrap; else rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rk}" data-prow="${esc(pendKey)}">${wrap}</div>`);
-    if (!hero) { hero = items.find(x => x.background) || items[0]; heroItem = hero; showHero(); if (heroItem) enrichHero(heroItem); }
-    bindCards(rows); bindShowAll(rows); bindRetry(rows);
+    heroSlide(items.find(x => x.background) || items[0]);
+    bindCards(rows); bindShowAll(rows); bindRetry(rows); bindNav(rows);
   };
   const feedFailLive = (pendKey, rowKey, titleHtml, msg) => {
     if (tab !== 'home' || !document.body.contains(rows)) return;
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
     if (rows.querySelector(`[data-prow="${CSS.escape(pendKey)}"]`)) return; // already showing something (cache) for this provider
-    rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2>${titleHtml}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}</div></div>`);
+    rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}</div></div>`);
     bindRetry(rows);
   };
   // Never let one provider hang the home screen: 25s cap each, all in parallel.
@@ -391,7 +438,6 @@ async function viewHome() {
     }
   }
   showHero();
-  if (heroItem) enrichHero(heroItem);
   bindRetry(rows);
   if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
   // Engines boot async (JVM cold start) — re-check while on home and fill in
@@ -517,6 +563,8 @@ let viewBackShow = 'home'; // where show-all ← returns to
 let homePoll = null; // engine-liveness poller while on home
 let startingEngines = false;
 const engineOf = (s) => s.engine || (/hikari/i.test(s.source || '') ? 'hikari' : /nuvio/i.test(s.source || '') ? 'nuvio' : /cloudstream/i.test(s.source || '') ? 'cloudstream' : 'stremio');
+// Parse a series episode's number from its title ("S1E169 …") or id ("sn:en:eid").
+const epNumOf = (e, i) => { const m = String((e && e.title) || '').match(/S\d+\s*E(\d+)/i) || String((e && e.id) || '').match(/:(\d+):[^:]*$/); const n = m ? +m[1] : NaN; return Number.isFinite(n) && n > 0 ? n : (i + 1); };
 // Display name for a server row: provider name only, never the backend that fetched it.
 const srcOf = (s) => String((s && s.source) || '').replace(/^(hikari|cloudstream|nuvio|stremio)\s*[·|\-–—:]\s*/i, '').trim() || 'Other';
 
@@ -598,7 +646,6 @@ async function openDetail(m) {
         } catch {}
       }
     }
-    const epNumOf = (e, i) => { const m = String((e && e.title) || '').match(/S\d+\s*E(\d+)/i) || String((e && e.id) || '').match(/:(\d+):[^:]*$/); const n = m ? +m[1] : NaN; return Number.isFinite(n) && n > 0 ? n : (i + 1); };
     // TMDB stills win: provider art is often the same poster on every episode.
     const stillFor = (e, i) => { const n = epNumOf(e, i); return (stills[n] && stills[n].still) || (stills['s' + curSn + 'e' + n] && stills['s' + curSn + 'e' + n].still) || e.image || meta.backdrop || meta.poster || ''; };
     const isSeries = meta.type !== 'movie' && eps.length > 1;
@@ -817,6 +864,37 @@ async function collectServers(meta, id, onOne, ep) {
   return out;
 }
 
+// Shared server browser: engine chips + source chips + search/quality + grouped rows.
+// Used by both the full-window servers page and the in-player servers drawer.
+const srvState = () => ({ eng: 'all', src: 'all', qual: 'all', text: '' });
+const srvGroups = (servers) => { const g = {}; for (const s of servers) { const k = srcOf(s); (g[k] = g[k] || []).push(s); } return Object.keys(g).sort((a, b) => g[b].length - g[a].length).map(k => ({ name: k, rows: g[k] })); };
+const srvOk = (s, f) => (f.eng === 'all' || engineOf(s) === f.eng) && (f.src === 'all' || srcOf(s) === f.src) && (f.qual === 'all' || qOf(s) === f.qual) && (!f.text || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(f.text));
+function srvChipsHtml(servers, f, pfx) {
+  const engOrder = ENGS.map(e => e[0]);
+  const ecount = {}, present = new Set();
+  for (const s of servers) { const k = engineOf(s); ecount[k] = (ecount[k] || 0) + 1; present.add(k); }
+  const engChips = [['all', 'All', null, servers.length]].concat(engOrder.filter(k => k !== 'all' && present.has(k)).map(k => [k, engLabel(k), (ENGS.find(e => e[0] === k) || [])[2], ecount[k]]));
+  const groups = srvGroups(servers);
+  const quals = [...new Set(servers.map(qOf))].sort((a, b) => qRank(b) - qRank(a) || (a < b ? -1 : 1));
+  const qCount = (w) => servers.filter(s => qOf(s) === w).length;
+  return `<div class="schips eng">${engChips.map(([k, l, dot, n]) => `<button class="chip${f.eng === k ? ' on' : ''}" data-${pfx}e="${esc(k)}">${dot ? `<span class="edot" style="background:${dot}"></span>` : ''}${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>`
+  + `<div class="schips src">${[[ 'all', `All sources`, servers.length ]].concat(groups.map(g => [g.name, g.name, g.rows.length])).map(([k, l, n]) => `<button class="chip${f.src === k ? ' on' : ''}" data-${pfx}s="${esc(k)}">${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>`
+  + `<div class="sfilter"><input class="in" id="${pfx}q" placeholder="Search servers…" value="${esc(f.text)}"><span class="sp"></span>${[['all', 'Any quality', servers.length]].concat(quals.map(w => [w, w, qCount(w)])).map(([k, l, n]) => `<button class="chip${f.qual === k ? ' on' : ''}" data-${pfx}q="${esc(k)}">${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>`;
+}
+function srvBindChips(root, servers, f, rerender, pfx) {
+  root.querySelectorAll(`[data-${pfx}e]`).forEach(b => b.onclick = () => { f.eng = b.dataset[pfx + 'e']; rerender(); });
+  root.querySelectorAll(`[data-${pfx}s]`).forEach(b => b.onclick = () => { f.src = b.dataset[pfx + 's']; rerender(); });
+  root.querySelectorAll(`[data-${pfx}q]`).forEach(b => b.onclick = () => { f.qual = b.dataset[pfx + 'q']; rerender(); });
+  const q = root.querySelector('#' + pfx + 'q');
+  if (q) q.oninput = () => { f.text = q.value.trim().toLowerCase(); const pos = q.selectionStart; rerender(); const nq = root.querySelector('#' + pfx + 'q'); if (nq) { nq.focus(); try { nq.setSelectionRange(pos, pos); } catch {} } };
+}
+function srvRowHtml(s, idx, cur) {
+  const name = srcOf(s), tags = qChips(s).map(x => `<span class="tag">${esc(x)}</span>`).join('');
+  const sub = (s.title || s.name || s.description || s.url || s.infoHash || '').trim();
+  const eng = engineOf(s);
+  return `<div class="srow${idx === cur ? ' cur' : ''}" data-i="${idx}"><span class="sav" style="background:${avColor(name)}">${esc(name.slice(0, 1).toUpperCase())}</span><span class="st"><b>${esc(name)}${idx === cur ? ' · playing' : ''}</b><small>${esc(sub)}</small></span><span class="schips2">${tags}<span class="tag eng">${esc(engLabel(eng))}</span></span><button class="splay" data-i="${idx}">▶</button></div>`;
+}
+
 // Full-window servers screen: fullscreen TMDB backdrop, chips on top, list below.
 async function openServers(meta, eps, epIdx) {
   try { $('#modal').hidden = true; } catch {}
@@ -828,37 +906,36 @@ async function openServers(meta, eps, epIdx) {
   const epTitle = ep.title || meta.name;
   const curEp = eps.indexOf(ep);
   let bg = meta.backdrop || meta.poster || '';
-  let filter = '';
+  const f = srvState();
   let servers = [];
   let done = false;
   v.innerHTML = `<div class="srvpage"><div class="srvbg" style="background-image:url('${esc(bg)}')"></div><div class="srvshade"></div>
     <div class="srvbody"><button class="dbback" id="srvback">←</button>
-    <div class="srvhead"><span class="tag">${esc(meta.type === 'movie' ? 'Movie' : 'Episode')}</span><h1>${esc(meta.name)}</h1><p class="mute">${esc(epTitle)}</p></div>
+    <div class="srvhead"><img class="srvposter" src="${esc(meta.poster || bg)}" alt=""><div class="srvtitle"><span class="tag">${esc(meta.type === 'movie' ? 'Movie' : 'Episode')}</span><h1>${esc(meta.name)}</h1><p class="mute">${esc(epTitle)}</p><div class="srvmeta mute" id="srvmeta"></div><span class="srvcount" id="srvcount"></span></div></div>
     <div class="chips" id="srvchips"></div>
     <div id="srvlist"><div class="empty">Asking every source…</div></div></div></div>`;
   $('#srvback').onclick = () => openDetail({ id: meta.__mid || meta.id, type: meta.type, name: meta.name, poster: meta.poster, base: meta.base, src: meta.src });
   const render = () => {
-    const qf = filter.trim().toLowerCase();
-    const groups = {};
-    for (const s of servers) { const g = srcOf(s); (groups[g] = groups[g] || []).push(s); }
-    const names = Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length);
-    $('#srvchips').innerHTML = `<input class="in" id="srvq" placeholder="Filter ${servers.length} servers…" value="${esc(filter)}">`;
-    const fq = $('#srvq'); if (fq) fq.oninput = () => { filter = fq.value; const pos = fq.selectionStart; render(); const nq = $('#srvq'); if (nq) { nq.focus(); try { nq.setSelectionRange(pos, pos); } catch {} } };
-    const vis = names.map(g => ({ g, rows: groups[g].filter(s => !qf || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(qf)) })).filter(x => x.rows.length);
-    $('#srvlist').innerHTML = (vis.length ? vis.map(({ g, rows }) => `<div class="drg"><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>` + rows.map(s => `<div class="stream" data-i="${servers.indexOf(s)}"><div class="t"><b>${esc(srcOf(s))}</b>\n${esc(s.title || s.name || s.description || s.url || s.infoHash || '')}</div>${s.url ? '<span class="tag">play</span>' : s.infoHash ? '<span class="tag warn">torrent</span>' : s.externalUrl ? '<span class="tag">open</span>' : ''}</div>`).join('')).join('') : (done ? '<div class="empty">No streams found for this filter. Try All — or reopen in a bit, sources load in the background.</div>' : '<div class="empty">Asking every source…</div>'))
+    const groups = srvGroups(servers);
+    const sc = $('#srvcount'); if (sc) sc.textContent = `${servers.length} servers from ${groups.length} sources`;
+    $('#srvchips').innerHTML = srvChipsHtml(servers, f, 'srv');
+    srvBindChips($('#srvchips'), servers, f, render, 'srv');
+    const vis = groups.map(g => ({ g: g.name, rows: g.rows.filter(s => srvOk(s, f)) })).filter(x => x.rows.length);
+    $('#srvlist').innerHTML = (vis.length ? vis.map(({ g, rows }) => `<div class="drg"><span class="sav sm" style="background:${avColor(g)}">${esc(g.slice(0, 1).toUpperCase())}</span><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>` + rows.map(s => srvRowHtml(s, servers.indexOf(s), -1)).join('')).join('') : (done ? '<div class="empty">No streams found for this filter. Try All — or reopen in a bit, sources load in the background.</div>' : '<div class="empty">Asking every source…</div>'))
       + (done ? '' : `<div class="mute" style="text-align:center;padding:10px">${servers.length} found so far…</div>`);
-    $('#srvlist').querySelectorAll('.stream').forEach(el => el.onclick = () => playFromList(servers, +el.dataset.i, epTitle, meta, eps, curEp));
+    $('#srvlist').querySelectorAll('.srow').forEach(el => el.onclick = () => playFromList(servers, +el.dataset.i, epTitle, meta, eps, curEp));
   };
   // Keep the origin id so ← can rebuild detail.
   meta.__mid = meta.__mid || meta.id;
   render();
-  // Prefer a high-quality TMDB backdrop when the provider art is missing.
-  if (!meta.backdrop) {
-    api('meta:full', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year).then(full => {
-      const hi = full && (full.meta.backdrop || (full.slides || [])[0]);
-      if (hi && tab === 'servers') { bg = hi; const el = document.querySelector('.srvbg'); if (el) el.style.backgroundImage = `url('${hi}')`; }
-    }).catch(() => {});
-  }
+  // Enrich the header (rating/year/runtime/genres) + backdrop via TMDB.
+  api('meta:full', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year).then(full => {
+    if (!full || tab !== 'servers') return;
+    const hi = full.meta.backdrop || (full.slides || [])[0];
+    if (hi && !meta.backdrop) { bg = hi; const el = document.querySelector('.srvbg'); if (el) el.style.backgroundImage = `url('${hi}')`; }
+    const mh = $('#srvmeta');
+    if (mh) mh.textContent = [full.meta.rating ? '★ ' + Number(full.meta.rating).toFixed(1) : '', full.meta.year || meta.year || '', full.meta.runtime ? fmtMin(full.meta.runtime) : '', ...((full.meta.genres || []).slice(0, 4))].filter(Boolean).join(' · ');
+  }).catch(() => {});
   servers = await collectServers(meta, ep.id, (live) => { servers = live; if (tab === 'servers') render(); }, ep);
   done = true; if (tab === 'servers') render();
   // Expose the finished list to the player drawer even if the user already pressed play.
@@ -951,6 +1028,7 @@ function refreshSubSelect() {
   sel.innerHTML = '<option value="-1">Subtitles off</option>';
   tracks.forEach((t, i) => { try { sel.add(new Option(t.label || t.language || ('Subtitle ' + (i + 1)), i)); } catch {} });
   try { sel.value = String(cur); } catch {}
+  try { syncSubBtn(); } catch {}
 }
 // HLS rendition picker: filled from the playing manifest's levels, Auto by
 // default. Only enabled for HLS streams with more than one rendition.
@@ -966,6 +1044,7 @@ function setupQualMenu() {
         const cur = qsel.value || '-1';
         qsel.innerHTML = '<option value="-1">Auto</option>' + lv.map((l, i) => `<option value="${i}">${l.height ? l.height + 'p' : (l.bitrate ? Math.round(l.bitrate / 1000) + 'k' : 'L' + (i + 1))}</option>`).join('');
         if ([...qsel.options].some(o => o.value === cur)) qsel.value = cur;
+        try { syncQualBtn(); } catch {}
       }
     } catch {}
   };
@@ -1023,6 +1102,9 @@ async function playFromList(list, idx, title, meta, eps, epIdx) {
       await tryPlayOnce(s, title, bg);
       window.__playerCtx.sidx = i; window.__playerCtx.servers = [...list];
       $('#ptitle').textContent = title || '';
+      try { const sh = $('#pshow'); const show = meta && meta.name && meta.name !== title ? meta.name : ''; if (sh) { sh.textContent = show; sh.style.display = show ? '' : 'none'; } } catch {}
+      const spb = $('#pspeedbtn'); if (spb) spb.textContent = (Math.round(vid.playbackRate * 100) / 100) + 'x';
+      try { applyFit((S.settings && S.settings.videoFit) || 'Fit'); } catch {}
       refreshPlayerDrawer();
       // Keep loading the rest in the background so switching is instant.
       if (meta && eps && eps.length) {
@@ -1056,6 +1138,25 @@ function refreshPlayerDrawer() {
   const k = dr.dataset.k; dr.hidden = true;
   if (k === 'Servers') window.openPlayerServers(); else if (k === 'Episodes') window.openPlayerEpisodes();
 }
+// Quality buckets parsed from server titles ("VegaMovies 1080p", "4K", ...).
+const qOf = (s) => {
+  const t = `${s.title || ''} ${s.name || ''}`;
+  const m = t.match(/(\d{3,4})p/i); if (m) return m[1] + 'p';
+  if (/4K|UHD|2160/i.test(t)) return '4K';
+  if (/1080/i.test(t)) return '1080p';
+  if (/720/i.test(t)) return '720p';
+  if (/480/i.test(t)) return '480p';
+  if (/\bHD\b/i.test(t)) return 'HD';
+  if (/CAM|HDCAM|TELESYNC|\bTS\b|\bTC\b/i.test(t)) return 'CAM';
+  return 'Other';
+};
+const qRank = (q) => q === '4K' ? 5000 : (/^(\d+)p$/.test(q) ? +q.replace('p', '') : (q === 'HD' ? 1 : 0));
+// Engine groups for the servers browsers (mock spec): label + dot color.
+const ENGS = [['all', 'All', null], ['stremio', 'Stremio', '#fb923c'], ['nuvio', 'Nuvio', '#4ade80'], ['cloudstream', 'CloudStream', '#38bdf8'], ['hikari', 'Hikari', '#a78bfa'], ['scraper', 'Scrapers', '#94a3b8']];
+const engLabel = (k) => (ENGS.find(e => e[0] === k) || [k, k])[1];
+const engDot = (k) => (ENGS.find(e => e[0] === k) || [])[2];
+// Filename-ish avatar letter + tint for a provider name.
+const avColor = (n) => { const s = String(n || '?'); let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return `hsl(${h},55%,45%)`; };
 const qChips = (s) => {
   const t = `${s.title || ''} ${s.name || ''}`;
   const out = [];
@@ -1072,55 +1173,38 @@ window.openPlayerServers = () => {
   const dr = $('#drawer');
   if (!dr.hidden && dr.dataset.k === 'Servers') { dr.hidden = true; return; }
   dr.dataset.k = 'Servers'; dr.hidden = false;
-  // Quality buckets parsed from server titles ("VegaMovies 1080p", "4K", ...).
-  // Picking a quality filters the list; the play button then tries that
-  // quality's servers first.
-  const qOf = (s) => {
-    const t = `${s.title || ''} ${s.name || ''}`;
-    const m = t.match(/(\d{3,4})p/i); if (m) return m[1] + 'p';
-    if (/4K|UHD|2160/i.test(t)) return '4K';
-    if (/1080/i.test(t)) return '1080p';
-    if (/720/i.test(t)) return '720p';
-    if (/480/i.test(t)) return '480p';
-    if (/\bHD\b/i.test(t)) return 'HD';
-    if (/CAM|HDCAM|TELESYNC|\bTS\b|\bTC\b/i.test(t)) return 'CAM';
-    return 'Other';
+  dr.classList.add('wide');
+  const f = srvState();
+  const playingSrc = (c.servers[c.sidx] && srcOf(c.servers[c.sidx])) || '';
+  const draw = () => {
+    const groups = srvGroups(c.servers);
+    dr.innerHTML = `<div class="drhead"><div><h3>Servers</h3><small>${c.servers.length} available · playing ${esc(playingSrc)}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
+      + `<div class="drchips">${srvChipsHtml(c.servers, f, 'dr')}</div>`
+      + `<div class="drlist">` + (groups.map(g => ({ g: g.name, rows: g.rows.filter(s => srvOk(s, f)) })).filter(x => x.rows.length).map(({ g, rows }) =>
+        `<div class="drg"><span class="sav sm" style="background:${avColor(g)}">${esc(g.slice(0, 1).toUpperCase())}</span><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>`
+        + rows.map(s => srvRowHtml(s, c.servers.indexOf(s), c.sidx)).join('')).join('')) + `</div>`;
+    $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); };
+    srvBindChips(dr, c.servers, f, draw, 'dr');
+    dr.querySelectorAll('.srow').forEach(el => el.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); playFromList(c.servers, +el.dataset.i, c.title, c.meta, c.eps, c.epIdx); });
   };
-  const qRank = (q) => q === '4K' ? 5000 : (/^(\d+)p$/.test(q) ? +q.replace('p', '') : (q === 'HD' ? 1 : 0));
-  let qf = 'all';
-  const draw = (f) => {
-    const q = (f || '').trim().toLowerCase();
-    const quals = [...new Set(c.servers.map(qOf))].sort((a, b) => qRank(b) - qRank(a) || (a < b ? -1 : 1));
-    const qCount = (w) => c.servers.filter(s => qOf(s) === w).length;
-    dr.innerHTML = `<div class="flex"><h3 class="sp">Servers · ${c.servers.length}</h3><button class="btn sm ghost" id="drclose">✕</button></div>`
-      + `<div class="qchips" style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0"><button class="chip${qf === 'all' ? ' on' : ''}" data-q="all">All · ${c.servers.length}</button>`
-      + quals.map(w => `<button class="chip${qf === w ? ' on' : ''}" data-q="${esc(w)}">${esc(w)} · ${qCount(w)}</button>`).join('') + `</div>`
-      + `<input class="in" id="drq" placeholder="Filter servers…" value="${esc(f || '')}">`
-      + (() => {
-        const groups = {};
-        for (const s of c.servers) { const g = srcOf(s); (groups[g] = groups[g] || []).push(s); }
-        return Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length).map(g => {
-          const rows = groups[g].map(s => c.servers.indexOf(s)).map(i => ({ s: c.servers[i], i }))
-            .filter(({ s }) => (qf === 'all' || qOf(s) === qf))
-            .filter(({ s }) => !q || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(q));
-          if (!rows.length) return '';
-          return `<div class="drg"><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>` + rows.map(({ s, i }) => {
-            const chips = qChips(s).map(x => `<span class="tag">${esc(x)}</span>`).join('');
-            const sub = (s.title || s.name || s.url || s.infoHash || '').trim();
-            return `<button class="drow${i === c.sidx ? ' cur' : ''}" data-gi="${i}"><span class="dt">${i === c.sidx ? '▶ ' : ''}${esc(srcOf(s))}<br><small>${esc(sub)}</small></span><span class="dc">${chips}</span></button>`;
-          }).join('');
-        }).join('');
-      })();
-    $('#drclose').onclick = () => dr.hidden = true;
-    dr.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { qf = b.dataset.q; draw($('#drq') ? $('#drq').value : ''); });
-    const fq = $('#drq'); if (fq) fq.oninput = () => { const val = fq.value; let pos = 0; try { pos = fq.selectionStart; } catch {} draw(val); const nq = $('#drq'); if (nq) { nq.focus(); try { nq.setSelectionRange(pos, pos); } catch {} } };
-    dr.querySelectorAll('[data-gi]').forEach(b => b.onclick = () => { dr.hidden = true; playFromList(c.servers, +b.dataset.gi, c.title, c.meta, c.eps, c.epIdx); });
-  };
-  draw('');
+  draw();
 };
 window.openPlayerEpisodes = () => {
   const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return toast('This plays a single movie.');
-  playerDrawer('Episodes', c.eps.map((e, i) => `${i === c.epIdx ? '▶ ' : ''}${e.title || ('Episode ' + (i + 1))}`), (i) => playEpisode(i));
+  const dr = $('#drawer');
+  if (!dr.hidden && dr.dataset.k === 'Episodes') { dr.hidden = true; return; }
+  dr.dataset.k = 'Episodes'; dr.hidden = false;
+  dr.classList.add('wide');
+  const curNo = epNumOf(c.eps[c.epIdx] || {}, c.epIdx);
+  dr.innerHTML = `<div class="drhead"><div><h3>Episodes</h3><small>${c.eps.length} episodes · now playing ${curNo}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
+    + `<div class="drlist">` + c.eps.map((e, i) => {
+      const n = epNumOf(e, i);
+      const img = e.image || c.meta.backdrop || c.meta.poster || '';
+      const cur = i === c.epIdx;
+      return `<button class="eprow${cur ? ' cur' : ''}" data-ep="${i}"><span class="epnum">${cur ? '▶' : n}</span><span class="epthumb" style="background-image:url('${esc(img)}')"></span><span class="ept"><b>${esc(e.title || ('Episode ' + n))}</b><small>${cur ? 'Episode ' + n + ' · Now playing' : 'Episode ' + n}</small></span></button>`;
+    }).join('') + `</div>`;
+  $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); };
+  dr.querySelectorAll('[data-ep]').forEach(b => b.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); playEpisode(+b.dataset.ep); });
 };
 async function playEpisode(i) {
   const c = window.__playerCtx; if (!c) return;
@@ -1135,7 +1219,7 @@ async function playEpisode(i) {
 }
 vid.onplaying = ploadHide;
 vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
-let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } } catch {} $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
+let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; } catch {} try { closePops(); } catch {} $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
 const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
@@ -1145,6 +1229,51 @@ $('#pfs').onclick = () => document.fullscreenElement ? document.exitFullscreen()
 $('#pspeed').onchange = (e) => vid.playbackRate = +e.target.value;
 $('#psub').onchange = (e) => [...vid.textTracks].forEach((t, i) => t.mode = i === +e.target.value ? 'showing' : 'disabled');
 $('#pqual').onchange = (e) => { try { if (hls) hls.currentLevel = +e.target.value; } catch {} };
+// ---- redesigned chrome: transport, popups, fit, speed, titles ----
+const SPEEDS = [0.5, 1, 1.25, 1.5, 2];
+const FITS = [['contain', 'Fit'], ['cover', 'Crop'], ['fill', 'Stretch']];
+const closePops = () => ['psubpop', 'pqualpop', 'pmorepop'].forEach(id => { const el = document.getElementById(id); if (el) el.hidden = true; });
+const togglePop = (id) => { const el = document.getElementById(id); if (!el) return; const was = el.hidden; closePops(); el.hidden = !was; };
+const xclick = (label) => { const b = [...document.querySelectorAll('#xbar button')].find(x => x.dataset.x === label); if (b) b.click(); else toast('Not available right now'); };
+const applyFit = (label) => { const f = FITS.find(x => x[1] === label) || FITS[0]; vid.style.objectFit = f[0]; const b = $('#pfit'); if (b) b.textContent = f[1]; };
+const cycleFit = () => { const cur = vid.style.objectFit || 'contain'; const i = (FITS.findIndex(f => f[0] === cur) + 1 + FITS.length) % FITS.length; vid.style.objectFit = FITS[i][0]; const b = $('#pfit'); if (b) b.textContent = FITS[i][1]; try { api('settings:set', { videoFit: FITS[i][1] }); S.settings.videoFit = FITS[i][1]; } catch {} };
+$('#pprev').onclick = () => { const c = window.__playerCtx; if (c && c.eps && c.eps.length) playEpisode(Math.max(0, (c.epIdx || 0) - 1)); else toast('This plays a single movie.'); };
+$('#pnext').onclick = () => { const c = window.__playerCtx; if (c && c.eps && c.eps.length) playEpisode(Math.min(c.eps.length - 1, (c.epIdx || 0) + 1)); else toast('This plays a single movie.'); };
+$('#prw').onclick = () => vid.currentTime = Math.max(0, vid.currentTime - 10);
+$('#pff').onclick = () => vid.currentTime = Math.min(vid.duration || 86400, vid.currentTime + 10);
+$('#pstats').onclick = () => xclick('Stats');
+$('#ppip').onclick = () => xclick('PiP');
+$('#pspeedbtn').onclick = () => { const i = (SPEEDS.indexOf(Math.round(vid.playbackRate * 100) / 100) + 1 + SPEEDS.length) % SPEEDS.length; vid.playbackRate = SPEEDS[i]; try { $('#pspeed').value = String(SPEEDS[i]); } catch {} $('#pspeedbtn').textContent = SPEEDS[i] + 'x'; };
+$('#pfit').onclick = cycleFit;
+document.addEventListener('click', (e) => { if (e.target.closest && (e.target.closest('.ppop') || e.target.closest('#psubbtn,#pqualbtn,#pmore'))) return; closePops(); }, true);
+const syncSubBtn = () => {
+  const tracks = [...vid.textTracks], cur = tracks.findIndex(t => t.mode === 'showing');
+  const b = $('#psubbtn'); if (b) b.textContent = cur >= 0 && tracks[cur] ? (tracks[cur].label || 'Subtitles') : 'Subtitles off';
+  const pop = $('#psubpop');
+  if (pop && !pop.hidden) {
+    pop.innerHTML = `<div class="pphead">SUBTITLES</div>` + [{ label: 'Subtitles off', i: -1 }].concat(tracks.map((t, i) => ({ label: t.label || t.language || ('Subtitle ' + (i + 1)), i }))).map(o => `<button class="${o.i === cur ? 'on' : ''}" data-sub="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('');
+    pop.querySelectorAll('[data-sub]').forEach(x => x.onclick = () => { const v = +x.dataset.sub; [...vid.textTracks].forEach((t, i) => t.mode = i === v ? 'showing' : 'disabled'); try { $('#psub').value = String(v); } catch {} syncSubBtn(); });
+  }
+};
+$('#psubbtn').onclick = (e) => { e.stopPropagation(); const pop = $('#psubpop'); if (pop && pop.hidden) syncSubBtn(); togglePop('psubpop'); };
+const syncQualBtn = () => {
+  const sel = $('#pqual'), b = $('#pqualbtn'); if (!b) return;
+  const cur = sel ? sel.value : '-1';
+  b.textContent = cur === '-1' ? 'Auto' : ((sel && sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].text) || 'Auto');
+  const pop = $('#pqualpop');
+  if (pop && !pop.hidden && sel) {
+    pop.innerHTML = `<div class="pphead">QUALITY</div>` + [...sel.options].map(o => `<button class="${String(o.value) === String(cur) ? 'on' : ''}" data-qv="${esc(o.value)}">${esc(o.text)}${String(o.value) === String(cur) ? ' ✓' : ''}</button>`).join('');
+    pop.querySelectorAll('[data-qv]').forEach(x => x.onclick = () => { try { if (hls) hls.currentLevel = +x.dataset.qv; } catch {} try { sel.value = x.dataset.qv; } catch {} syncQualBtn(); });
+  }
+};
+$('#pqualbtn').onclick = (e) => { e.stopPropagation(); togglePop('pqualpop'); syncQualBtn(); };
+$('#pmore').onclick = (e) => {
+  e.stopPropagation();
+  const pop = $('#pmorepop');
+  pop.innerHTML = `<button data-m="PiP">⧉ Picture in picture</button><button data-m="Stats">📊 Playback stats</button><button data-m="Sub">📄 Load subtitle file…</button><button data-m="Night">🌙 Night mode (volume leveler)</button><button data-m="Mpv">▶ Open in mpv</button>`;
+  pop.querySelectorAll('[data-m]').forEach(x => x.onclick = () => { closePops(); const k = x.dataset.m; if (k === 'PiP') xclick('PiP'); else if (k === 'Stats') xclick('Stats'); else if (k === 'Sub') xclick('Sub file'); else if (k === 'Night') xclick('Night'); else if (k === 'Mpv') xclick('mpv ▶'); });
+  closePops(); pop.hidden = false;
+};
 vid.addEventListener('loadedmetadata', refreshSubSelect);
 try { if (vid.textTracks && vid.textTracks.addEventListener) vid.textTracks.addEventListener('addtrack', () => setTimeout(refreshSubSelect, 300)); } catch {}
 $('#seek').oninput = (e) => vid.currentTime = vid.duration * e.target.value / 1000;
@@ -1162,7 +1291,7 @@ $('#player').onmousemove = () => { $('#pui').classList.remove('hide'); clearTime
 document.addEventListener('keydown', (e) => {
   if ($('#player').hidden || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'range') return;
   const k = e.key.toLowerCase(), seek = (d) => vid.currentTime = Math.max(0, vid.currentTime + d);
-  const map = { ' ': () => $('#pplay').click(), k: () => $('#pplay').click(), arrowleft: () => seek(e.shiftKey ? -1 : -3), arrowright: () => seek(e.shiftKey ? 1 : 3), j: () => seek(-10), l: () => seek(10), arrowup: () => vid.volume = Math.min(1, vid.volume + .1), arrowdown: () => vid.volume = Math.max(0, vid.volume - .1), m: () => vid.muted = !vid.muted, f: () => $('#pfs').click(), escape: () => closePlayer() };
+  const map = { ' ': () => $('#pplay').click(), k: () => $('#pplay').click(), a: () => cycleFit(), arrowleft: () => seek(e.shiftKey ? -1 : -3), arrowright: () => seek(e.shiftKey ? 1 : 3), j: () => seek(-10), l: () => seek(10), arrowup: () => vid.volume = Math.min(1, vid.volume + .1), arrowdown: () => vid.volume = Math.max(0, vid.volume - .1), m: () => vid.muted = !vid.muted, f: () => $('#pfs').click(), escape: () => closePlayer() };
   if (map[k]) { e.preventDefault(); map[k](); }
 });
 if (window.lumen.onPlayerClose) window.lumen.onPlayerClose(() => { try { closePlayer(); } catch {} });
@@ -1244,25 +1373,110 @@ async function viewExt() {
   }
 }
 
+let setTab = 'general';
 async function viewSettings() {
-  await refresh(); $('#view').innerHTML = `<h1>Settings</h1><div class="box"><b>TMDB API key</b><p class="mute" style="margin:4px 0 10px">A built-in key is included so art, ratings, cast and episode stills work out of the box. Paste your own TMDB v3 key to override it.</p><div class="flex"><input class="in" id="tk" value="${esc(S.settings.tmdbKey)}" placeholder="TMDB v3 API key (optional — built-in key used if blank)"><button class="btn" id="tks">Save</button></div></div>
-  <div class="box"><b>Shortcuts</b><p class="mute">Space/K play · I stats · P PiP · V subtitles · ←/→ ±3s · J/L ±10s · Shift+←/→ ±1s · ↑/↓ volume · M mute · F fullscreen · Esc close player</p></div>
-  <div class="box"><b>App log</b><p class="mute" style="margin:4px 0 10px">Live log: downloads, engine start errors, metadata fallback. Save it as a .txt and send it to the developer when something breaks.</p>
-  <div class="flex" style="margin-bottom:10px"><button class="btn sm" id="logr">Refresh</button><button class="btn sm ghost" id="logs">Save as .txt</button><button class="btn sm ghost" id="logc">Clear</button><span class="sp"></span><span class="mute" id="logmeta" style="font-size:12px"></span></div>
-  <pre id="logview" class="logview">Loading…</pre></div>
-  <div class="box"><b>Install diagnostics</b><p class="mute" style="margin:4px 0 10px">Where the app looks for Java and the engines on this machine.</p><pre id="diagview" class="logview">Loading…</pre></div>`;
-  $('#tks').onclick = guard(async () => { await api('settings:set', { tmdbKey: $('#tk').value.trim() }); toast('Saved'); });
-  const loadLog = async () => { try { const t = await api('log:get'); const el = $('#logview'); if (!el) return; el.textContent = t; el.scrollTop = el.scrollHeight; const n = t.split('\n').length; $('#logmeta').textContent = n + ' lines'; } catch (e) { const el = $('#logview'); if (el) el.textContent = 'Could not read log: ' + e.message; } };
-  const loadDiag = async () => { try { $('#diagview').textContent = JSON.stringify(await api('diag:paths'), null, 2); } catch (e) { const el = $('#diagview'); if (el) el.textContent = 'Could not read diagnostics: ' + e.message; } };
-  await loadLog(); await loadDiag();
-  $('#logr').onclick = () => loadLog();
-  $('#logc').onclick = guard(async () => { await api('log:clear'); await loadLog(); toast('Log cleared'); });
-  $('#logs').onclick = () => { try { const blob = new Blob([$('#logview').textContent || ''], { type: 'text/plain' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'lumen-log.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Log saved'); } catch (e) { toast(e.message); } };
-  window.__logTimer = window.__logTimer || null; try { clearInterval(window.__logTimer); } catch {}
-  window.__logTimer = setInterval(() => { if (tab === 'settings' && $('#logview') && !document.hidden) loadLog(); }, 4000);
+  await refresh(); const v = $('#view');
+  const c = S.settings || {};
+  const save = async (o) => { S.settings = await api('settings:set', o); };
+  const tabs = [['general', 'General'], ['playback', 'Playback'], ['subs', 'Subtitles'], ['library', 'Library & anime'], ['shortcuts', 'Shortcuts'], ['diag', 'Diagnostics']];
+  v.innerHTML = `<h1>Settings</h1><p class="mute">Tune playback, subtitles and metadata. Changes save automatically.</p>
+  <div class="setwrap"><div class="setnav">${tabs.map(([k, l]) => `<button data-set="${k}" class="${setTab === k ? 'on' : ''}">${l}</button>`).join('')}</div><div class="setbody" id="setbody"></div></div>`;
+  v.querySelectorAll('[data-set]').forEach(b => b.onclick = () => { setTab = b.dataset.set; viewSettings(); });
+  const body = $('#setbody');
+  const card = (title, sub, inner) => `<div class="setcard"><div class="setchead"><div><b>${title}</b><small>${sub}</small></div></div>${inner}</div>`;
+  const row2 = (t, sub, ctrl) => `<div class="setrow"><div><b>${t}</b><small>${sub}</small></div><div class="setctl">${ctrl}</div></div>`;
+  const seg = (id, pairs, cur) => `<div class="seg" id="${id}">${pairs.map(([pv, l]) => `<button data-v="${esc(pv)}" class="${String(pv) === String(cur) ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>`;
+  const tgl = (id, on) => `<button class="tgl${on ? ' on' : ''}" id="${id}" role="switch" aria-checked="${!!on}"><i></i></button>`;
+  const bindSeg = (id, set) => { const el = document.getElementById(id); if (!el) return; el.querySelectorAll('button').forEach(b => b.onclick = guard(async () => { el.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); await set(b.dataset.v); })); };
+  const bindTgl = (id, set) => { const el = document.getElementById(id); if (!el) return; el.onclick = guard(async () => { const on = !el.classList.contains('on'); el.classList.toggle('on', on); el.setAttribute('aria-checked', on); await set(on); }); };
+  const fmtB = (n) => n > 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? Math.round(n / 1e3) + ' KB' : n + ' B';
+
+  if (setTab === 'general') {
+    body.innerHTML = card('General', 'Metadata used for artwork, ratings, cast and episode stills.',
+      row2('TMDB API key', 'A built-in key is active — paste your own v3 key to override it.',
+        `<div class="flex"><input class="in" id="tk" type="password" value="${esc(c.tmdbKey || '')}" placeholder="TMDB v3 API key (optional)"><button class="btn ghost sm eye" id="tkeye" title="Show key">👁</button><button class="btn sm" id="tks">Save</button></div>`))
+      + card('Updates', 'New builds publish as GitHub releases with installer downloads.',
+        row2('Update channel', 'Preview follows prereleases; Stable follows finished releases only.', seg('upch', [['stable', 'Stable'], ['preview', 'Preview']], c.updChannel || 'stable'))
+        + row2('Check for updates', 'Compare this build against the release channel.', `<div class="flex"><button class="btn sm" id="uchk">Check now</button><span class="mute" id="ures"></span></div>`)
+        + row2('Notify on startup', 'Tell me when a newer build is available.', tgl('uauto', c.autoUpdate !== false)));
+    $('#tks').onclick = guard(async () => { await save({ tmdbKey: $('#tk').value.trim() }); toast('Saved'); });
+    $('#tkeye').onclick = () => { const i = $('#tk'); i.type = i.type === 'password' ? 'text' : 'password'; };
+    bindSeg('upch', (x) => save({ updChannel: x }));
+    bindTgl('uauto', (on) => save({ autoUpdate: on }));
+    $('#uchk').onclick = guard(async () => {
+      const r = await api('update:check'); const el = $('#ures'); if (!el) return;
+      el.innerHTML = r.update ? `v${esc(r.latest)} available — you have v${esc(r.current)}. <button class="btn sm" id="uget">Get it</button>` : `You're on the latest (v${esc(r.current)}).`;
+      const g = $('#uget'); if (g) g.onclick = () => api('open:external', r.url);
+    });
+  } else if (setTab === 'playback') {
+    body.innerHTML = card('Playback', 'Default video fit and the external mpv engine for Anime4K upscaling.',
+      row2('Default video fit', 'How video fills the window. Switch any time with the fit button or the A key.', seg('fitseg', [['Fit', 'Fit'], ['Crop', 'Crop'], ['Stretch', 'Stretch']], c.videoFit || 'Fit'))
+      + row2('mpv path', 'Leave blank to use mpv from your PATH. Open in mpv lives in the player ••• menu.', `<div class="flex"><input class="in" id="mp" placeholder="C:\\mpv\\mpv.exe" value="${esc(c.mpvPath || '')}"><button class="btn sm" id="mps">Save</button></div>`)
+      + row2('Anime4K upscaling', 'Real-time shader upscaling (needs mpv).', seg('a4seg', [['off', 'Off'], ['fast', 'Fast'], ['hq', 'HQ']], c.anime4k || 'off'))
+      + row2('Smooth motion', 'Frame interpolation to ~60fps (needs mpv).', tgl('ipsw', !!c.interp))
+      + row2('Hardware acceleration', 'Takes effect after restart. Turn off if video shows a black screen.', `<div class="flex">${tgl('hwsw', !c.hwOff)}<button class="btn sm ghost" id="hwre" hidden>Restart now</button></div>`));
+    bindSeg('fitseg', async (x) => { await save({ videoFit: x }); try { applyFit(x); } catch {} });
+    $('#mps').onclick = guard(async () => { await save({ mpvPath: $('#mp').value.trim() }); toast('Saved'); });
+    bindSeg('a4seg', (x) => save({ anime4k: x }));
+    bindTgl('ipsw', (on) => save({ interp: on }));
+    bindTgl('hwsw', async (on) => { await api('hwaccel:set', !on); S.settings.hwOff = !on; const r = $('#hwre'); if (r) r.hidden = false; toast('Restart to apply'); });
+    const re = $('#hwre'); if (re) re.onclick = () => api('app:restart');
+  } else if (setTab === 'subs') {
+    const o = (() => { try { return JSON.parse(localStorage.getItem('lumen:sub')) || {}; } catch { return {}; } })();
+    const size = o.size || 100, color = o.color || '#ffffff', bg = o.bg == null ? 0.6 : o.bg;
+    const hex = Math.round(bg * 255).toString(16).padStart(2, '0');
+    body.innerHTML = card('Subtitles', 'Look of captions in the player.',
+      `<div class="subprev"><span id="subprevline" style="font-size:${size}%;color:${color};background:#000000${hex}">The quick brown fox jumps over the lazy dog.</span></div>`
+      + row2('Size', 'Caption text size.', `<div class="flex"><input type="range" id="ss" min="60" max="220" value="${size}"><b id="ssv">${size}%</b></div>`)
+      + row2('Text color', 'Caption text color.', `<div class="flex"><input type="color" id="sc" value="${color}"><b id="scv">${esc(color)}</b></div>`)
+      + row2('Background opacity', 'Caption background darkness.', `<div class="flex"><input type="range" id="sb" min="0" max="1" step="0.05" value="${bg}"><b id="sbv">${Math.round(bg * 100)}%</b></div>`));
+    const upd = () => {
+      const n = { size: +$('#ss').value, color: $('#sc').value, bg: +$('#sb').value };
+      try { localStorage.setItem('lumen:sub', JSON.stringify(n)); } catch {}
+      try { applySub(); } catch {}
+      const h = Math.round(n.bg * 255).toString(16).padStart(2, '0');
+      const ln = $('#subprevline'); if (ln) { ln.style.fontSize = n.size + '%'; ln.style.color = n.color; ln.style.background = '#000000' + h; }
+      $('#ssv').textContent = n.size + '%'; $('#scv').textContent = n.color; $('#sbv').textContent = Math.round(n.bg * 100) + '%';
+    };
+    ['ss', 'sc', 'sb'].forEach(i => { const el = document.getElementById(i); if (el) el.oninput = upd; });
+  } else if (setTab === 'library') {
+    body.innerHTML = card('Library & anime', 'Episode lists and Discord presence.',
+      row2('Hide filler episodes', 'Pure-filler anime episodes are removed from lists.', tgl('hfsw', !!c.hideFiller))
+      + row2('Discord Rich Presence', 'Your own Discord application client ID — shows what you watch.', `<div class="flex"><input class="in" id="dc" placeholder="Application client ID" value="${esc(c.discordId || '')}"><button class="btn sm" id="dcs">Save</button></div>`))
+      + card('Storage', 'What the app keeps on this machine.', `<div id="duview"><span class="mute">Measuring…</span></div><div class="flex" style="margin-top:10px"><button class="btn sm ghost" id="duc">Clear cache</button><button class="btn sm ghost" id="dut">Clear torrent downloads</button></div>`);
+    bindTgl('hfsw', (on) => save({ hideFiller: on }));
+    $('#dcs').onclick = guard(async () => { await save({ discordId: $('#dc').value.trim() }); toast('Saved'); });
+    const loadU = async () => { try { const u = await api('data:usage'); const el = $('#duview'); if (el) el.innerHTML = u.items.map(r => `<div class="kv"><span>${esc(r.label)}</span><b>${fmtB(r.bytes)}</b></div>`).join('') + `<div class="kv tot"><span>Total</span><b>${fmtB(u.total)}</b></div>`; } catch (e) { const el = $('#duview'); if (el) el.textContent = 'Could not measure: ' + e.message; } };
+    await loadU();
+    $('#duc').onclick = guard(async () => { await api('data:clear', 'cache'); await loadU(); toast('Cache cleared'); });
+    $('#dut').onclick = guard(async () => { await api('data:clear', 'torrents'); await loadU(); toast('Torrent downloads cleared'); });
+  } else if (setTab === 'shortcuts') {
+    const rows = [['Space / K', 'Play / pause'], ['← / →', 'Seek ±3s (Shift: ±1s)'], ['J / L', 'Seek ∓10s'], ['↑ / ↓', 'Volume'], ['M', 'Mute'], ['F', 'Fullscreen'], ['V', 'Toggle subtitles'], ['I', 'Playback stats'], ['P', 'Picture in picture'], ['A', 'Cycle video fit'], ['E / Q', 'Episodes / Servers drawer'], ['N + Shift', 'Next episode'], ['G / H', 'Subtitle delay ∓100ms'], ['> / < + Shift', 'Speed +/−'], ['/', 'Reset speed'], ['Esc', 'Close player']];
+    body.innerHTML = card('Shortcuts', 'Keyboard controls for the player.', rows.map(([k, d]) => `<div class="kv"><span><kbd>${esc(k)}</kbd></span><b>${esc(d)}</b></div>`).join(''));
+  } else {
+    body.innerHTML = card('Version', 'This build and its runtime.',
+      `<div id="verview"><span class="mute">Loading…</span></div><div class="flex" style="margin-top:10px"><button class="btn sm" id="vchk">Check for updates</button><button class="btn sm ghost" id="vcopy">Copy diagnostics</button><span class="mute" id="vres"></span></div>`)
+      + card('App log', 'Downloads, engine start errors, metadata fallback. Save it as a .txt and send it to the developer when something breaks.',
+        `<div class="flex" style="margin-bottom:10px"><button class="btn sm" id="logr">Refresh</button><button class="btn sm ghost" id="logs">Save as .txt</button><button class="btn sm ghost" id="logc">Clear</button><span class="sp"></span><span class="mute" id="logmeta" style="font-size:12px"></span></div><pre id="logview" class="logview">Loading…</pre>`)
+      + card('Install diagnostics', 'Where the app looks for Java and the engines on this machine.', `<pre id="diagview" class="logview">Loading…</pre>`);
+    const loadVer = async () => { try { const a = await api('app:version'); const el = $('#verview'); if (el) el.innerHTML = `<div class="kv"><span>App</span><b>v${esc(a.version)}</b></div><div class="kv"><span>Electron / Chrome</span><b>${esc(a.electron)} / ${esc(a.chrome)}</b></div><div class="kv"><span>Platform</span><b>${esc(a.platform)}</b></div>`; } catch (e) { const el = $('#verview'); if (el) el.textContent = 'Could not read version: ' + e.message; } };
+    await loadVer();
+    $('#vchk').onclick = guard(async () => { const r = await api('update:check'); const el = $('#vres'); if (el) el.innerHTML = r.update ? `v${esc(r.latest)} available. <button class="btn sm" id="vget">Get it</button>` : 'Up to date.'; const g = $('#vget'); if (g) g.onclick = () => api('open:external', r.url); });
+    $('#vcopy').onclick = guard(async () => { const [a, d] = await Promise.all([api('app:version'), api('diag:paths')]); const t = JSON.stringify({ version: a, diag: d }, null, 2); try { await navigator.clipboard.writeText(t); } catch { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } toast('Diagnostics copied'); });
+    const loadLog = async () => { try { const t = await api('log:get'); const el = $('#logview'); if (!el) return; el.textContent = t; el.scrollTop = el.scrollHeight; const n = t.split('\n').length; $('#logmeta').textContent = n + ' lines'; } catch (e) { const el = $('#logview'); if (el) el.textContent = 'Could not read log: ' + e.message; } };
+    const loadDiag = async () => { try { $('#diagview').textContent = JSON.stringify(await api('diag:paths'), null, 2); } catch (e) { const el = $('#diagview'); if (el) el.textContent = 'Could not read diagnostics: ' + e.message; } };
+    await loadLog(); await loadDiag();
+    $('#logr').onclick = () => loadLog();
+    $('#logc').onclick = guard(async () => { await api('log:clear'); await loadLog(); toast('Log cleared'); });
+    $('#logs').onclick = () => { try { const blob = new Blob([$('#logview').textContent || ''], { type: 'text/plain' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'lumen-log.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Log saved'); } catch (e) { toast(e.message); } };
+    try { clearInterval(window.__logTimer); } catch {}
+    window.__logTimer = setInterval(() => { if (setTab === 'diag' && tab === 'settings' && $('#logview') && !document.hidden) loadLog(); }, 4000);
+  }
 }
 
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
-const go = guard(async (t) => { try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
+const go = guard(async (t) => { try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { clearInterval(window.__heroT); } catch {} window.__heroT = null; try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => go(b.dataset.tab));
 go('home');
+// Notify once per launch when a newer build exists (unless the user opted out).
+if (!window.__updChecked) { window.__updChecked = true; setTimeout(async () => { try { if ((S.settings || {}).autoUpdate === false) return; const r = await api('update:check'); if (r && r.update) toast(`Update ${r.latest} available — see Settings › General`); } catch {} }, 9000); }

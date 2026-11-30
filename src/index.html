@@ -12,11 +12,21 @@
 <div id="modal" hidden></div><div id="toast"></div>
 <div id="player" hidden><video id="vid" autoplay crossorigin="anonymous"></video>
   <div id="pload" hidden><div class="plt"><div id="pltitle"></div><div class="pspin"></div><div id="plsub" class="mute">Loading…</div></div><img id="plimg" alt="" hidden></div>
-  <div id="pui"><div class="ptop"><button id="pback">←</button><span id="ptitle"></span><span class="sp"></span><button id="psrvs">Servers</button><button id="peps">Episodes</button><button id="pmini">Mini</button></div>
+  <div id="pui"><div class="ptop"><button id="pback">←</button><div class="pttl"><small id="pshow"></small><span id="ptitle"></span></div><span class="sp"></span><button id="psrvs">Servers</button><button id="peps">Episodes</button><button id="ppip" title="Picture in picture">⧉</button><button id="pmini" hidden>Mini</button></div>
   <div class="pbot"><input type="range" id="seek" min="0" max="1000" value="0"><div class="prow">
-  <button id="pplay">⏵</button><button id="pm">🔊</button><input type="range" id="vol" min="0" max="1" step="0.05" value="1">
+  <button id="pprev" title="Previous episode">⏮</button><button id="prw" title="Back 10 seconds">↺</button>
+  <button id="pplay">⏵</button><button id="pff" title="Forward 10 seconds">↻</button><button id="pnext" title="Next episode">⏭</button>
+  <button id="pm">🔊</button><input type="range" id="vol" min="0" max="1" step="0.05" value="1">
   <span id="ptime">0:00 / 0:00</span><span class="sp"></span>
-  <select id="pspeed"><option>0.5</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select>
-  <select id="pqual"><option value="-1">Auto</option></select>
-  <select id="psub"><option value="-1">Subtitles off</option></select><button id="pfs">⛶</button></div></div></div></div>
+  <button id="pstats" title="Playback stats">📊</button>
+  <button id="pspeedbtn" title="Playback speed">1x</button>
+  <button id="pqualbtn" title="Quality">Auto</button>
+  <button id="psubbtn" title="Subtitles">Subtitles off</button>
+  <button id="pfit" title="Video fit">Fit</button>
+  <button id="pmore" title="More">•••</button><button id="pfs">⛶</button>
+  <span id="plegacy" hidden><select id="pspeed"><option>0.5</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select><select id="pqual"><option value="-1">Auto</option></select><select id="psub"><option value="-1">Subtitles off</option></select></span></div>
+  <div class="ppop" id="psubpop" hidden></div>
+  <div class="ppop" id="pqualpop" hidden></div>
+  <div class="ppop" id="pmorepop" hidden></div></div></div>
+  <div id="xbar" hidden></div></div></div>
 <script src="../node_modules/hls.js/dist/hls.min.js"></script><script src="app.js"></script><script src="extras.js"></script><script src="extras2.js"></script><script src="extras3.js"></script></body></html>

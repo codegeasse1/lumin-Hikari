@@ -31,8 +31,16 @@ views.home = async () => {
   await origHome(); if (tab !== 'home') return;
   const v = $('#view'); if (!v || !v.querySelector('.homebar')) return; // view was replaced — never inject home blocks elsewhere
   const cw = LS.get('lumen:cw', []), fav = LS.get('lumen:fav', []);
-  const sect = (t, items, prog, key) => items.length ? `<div class="rowhead"><h2>${t}</h2><span class="sp"></span>${key === 'cw' ? '<button class="btn sm ghost" id="cwclear">Clear</button>' : ''}</div><div class="row cwrow">${items.map(x => { const m = x.meta || x; const c = card(m).replace('</small>', (prog && x.ep ? esc(x.ep) : '') + '</small>').replace('</div><p>', `${prog ? `<div style="position:relative;top:-6px;height:4px;background:#fff3;border-radius:4px"><div style="width:${Math.round(x.pct * 100)}%;height:100%;background:var(--acc);border-radius:4px"></div></div>` : ''}</div><p>`); return key === 'cw' ? `<div class="cwcard" data-cwk="${esc((m.src || '') + '|' + m.id)}">${c}<button class="cwx" data-cwk="${esc((m.src || '') + '|' + m.id)}" title="Remove">✕</button></div>` : c; }).join('')}</div>` : '';
+  const cwx = (m) => `${esc((m.src || '') + '|' + m.id)}`;
+  const sect = (t, items, prog, key) => items.length ? `<div class="rowhead"><h2><span class="racc"></span>${t}</h2><span class="sp"></span>${key === 'cw' ? '<button class="shall" id="cwclear">Clear all</button><button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button>' : ''}</div><div class="row cwrow">${items.map(x => {
+    const m = x.meta || x;
+    if (key !== 'cw') return card(m);
+    const pct = Math.round((x.pct || 0) * 100);
+    return `<div class="cwcard" data-cwk="${cwx(m)}"><div class="cwimg" style="background-image:url('${esc(m.poster || '')}')"><span class="pct">${pct}%</span></div><div class="cbar"><i style="width:${pct}%"></i></div><p>${esc(m.name)}</p><small>${esc(x.ep || m.releaseInfo || m.year || '')}</small><button class="cwx" data-cwk="${cwx(m)}" title="Remove">✕</button></div>`;
+  }).join('')}</div>` : '';
   const pre = document.createElement('div'); pre.id = 'cwblock'; pre.innerHTML = sect('Continue watching', cw, true, 'cw') + sect('My list', fav, false, 'fav');
+  if (!pre.innerHTML) return;
+  pre.querySelectorAll('[data-rnav]').forEach(b => b.onclick = () => { const row = b.closest('.rowhead').nextElementSibling; if (row && row.scrollBy) row.scrollBy({ left: row.clientWidth * 0.8 * +b.dataset.rnav, behavior: 'smooth' }); });
   if (!pre.innerHTML) return;
   const feat = v.querySelector('.feat');
   if (feat && feat.nextSibling) v.insertBefore(pre, feat.nextSibling); else v.insertBefore(pre, v.children[1]); bindCards(pre);
@@ -48,8 +56,9 @@ openDetail = async (m) => { await origDetail(m); const hero = document.querySele
   b.onclick = () => { let f = LS.get('lumen:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [m, ...f]; LS.set('lumen:fav', f); set(); };
   const w = $('#watch'); (w ? w.parentNode : hero).insertBefore(b, w ? w.nextSibling : hero.querySelector('h2')); };
 
-// Player extras: PiP, stats, subtitle import, subtitle style
-const bar = $('.prow'), add = (html, fn) => { const e = document.createElement('button'); e.innerHTML = html; e.onclick = fn; bar.insertBefore(e, $('#pfs')); return e; };
+// Player extras: PiP, stats, subtitle import, subtitle style.
+// Extra buttons live in the hidden #xbar strip — the player's ••• menu clicks them.
+const bar = $('#xbar'), add = (html, fn) => { const e = document.createElement('button'); e.innerHTML = html; e.dataset.x = html; e.onclick = fn; bar.appendChild(e); return e; };
 add('PiP', () => document.pictureInPictureElement ? document.exitPictureInPicture() : vid.requestPictureInPicture().catch(e => toast(e.message)));
 const stat = document.createElement('div'); stat.style.cssText = 'position:absolute;top:70px;left:22px;background:#000a;padding:10px 14px;border-radius:10px;font:12px monospace;white-space:pre;display:none;color:#9be'; $('#player').appendChild(stat);
 add('Stats', () => stat.style.display = stat.style.display === 'none' ? 'block' : 'none');
@@ -63,6 +72,4 @@ file.onchange = async () => { const f = file.files[0]; if (!f) return; let t = a
 document.addEventListener('keydown', (e) => { if ($('#player').hidden) return; const k = e.key.toLowerCase(); if (k === 'i') stat.style.display = stat.style.display === 'none' ? 'block' : 'none'; if (k === 'p') vid.requestPictureInPicture().catch(() => {}); if (k === 'v') [...vid.textTracks].forEach(t => t.mode = t.mode === 'showing' ? 'disabled' : 'showing'); });
 const styleEl = document.createElement('style'); document.head.appendChild(styleEl);
 const applySub = () => { const o = LS.get('lumen:sub', { size: 100, color: '#ffffff', bg: 0.6 }); const hex = Math.round(o.bg * 255).toString(16).padStart(2, '0'); styleEl.textContent = `video::cue{font-size:${o.size}%;color:${o.color};background:#000000${hex};}`; return o; }; applySub();
-const origSet = views.settings; views.settings = async () => { await origSet(); const o = applySub(), box = document.createElement('div'); box.className = 'box';
-  box.innerHTML = `<b>Subtitle style</b><div class="flex" style="margin-top:10px">Size <input type="range" id="ss" min="60" max="220" value="${o.size}"> Color <input type="color" id="sc" value="${o.color}"> Background <input type="range" id="sb" min="0" max="1" step="0.1" value="${o.bg}"></div>`;
-  $('#view').appendChild(box); const upd = () => { LS.set('lumen:sub', { size: +$('#ss').value, color: $('#sc').value, bg: +$('#sb').value }); applySub(); }; ['ss', 'sc', 'sb'].forEach(i => $('#' + i).oninput = upd); };
+// (Subtitle controls now live in Settings › Subtitles — the old appended box is retired.)

@@ -3,7 +3,7 @@ const $$ = (s) => [...document.querySelectorAll(s)], pl = $('#player'); let AUTO
 const cfg = () => S.settings || {}, setCfg = async (o) => { S.settings = await api('settings:set', o); };
 const visEps = () => $$('.eps button').filter(b => b.style.display !== 'none');
 document.addEventListener('click', (e) => { const b = e.target.closest('.eps button'); if (b) CUR = b; }, true);
-const _ls = loadStreams; loadStreams = async (...a) => { await _ls(...a); if (AUTO) { AUTO = false; const el = [...document.querySelectorAll('#srvlist .stream, #streams .stream')].find(x => x.querySelector('.tag:not(.warn)')); el ? el.click() : toast('No playable stream for that episode'); } };
+const _ls = loadStreams; loadStreams = async (...a) => { await _ls(...a); if (AUTO) { AUTO = false; const el = [...document.querySelectorAll('#srvlist .srow, #srvlist .stream, #streams .stream')].find(x => x.querySelector('.tag:not(.warn)')); el ? el.click() : toast('No playable stream for that episode'); } };
 const nextEp = () => { const l = visEps(), n = l[l.indexOf(CUR) + 1]; if (!n) return toast('No next episode'); AUTO = true; n.click(); };
 vid.addEventListener('ended', () => { if (visEps().length) nextEp(); });
 
@@ -51,16 +51,10 @@ document.addEventListener('keydown', (e) => { if (pl.hidden || /INPUT|SELECT|TEX
   if (k === 'n' && e.shiftKey) nextEp(); else if (k === 'e') window.openPlayerEpisodes(); else if (k === 'q') window.openPlayerServers(); else if (k === 'd') night(); else if (k === 'g') { shift(-.1); toast('Subtitle -100ms'); } else if (k === 'h') { shift(.1); toast('Subtitle +100ms'); }
   else if (e.shiftKey && (e.key === '>' || e.key === '<')) { vid.playbackRate = Math.max(.25, Math.min(4, vid.playbackRate + (e.key === '>' ? .25 : -.25))); toast(vid.playbackRate + 'x'); } else if (e.key === '/') vid.playbackRate = 1; });
 
-// settings
-const _s = views.settings; views.settings = async () => { await _s(); const c = cfg(), box = document.createElement('div');
-  box.innerHTML = `<div class="box"><b>Playback engine (mpv)</b><p class="mute" style="margin:4px 0 10px">Needed for Anime4K and 60fps interpolation. Press "mpv ▶" in the player.</p><div class="flex"><input class="in" id="mp" placeholder="mpv path (blank = mpv on PATH)" value="${esc(c.mpvPath || '')}"><select class="in" id="a4" style="max-width:200px"><option value="off">Anime4K off</option><option value="fast">Anime4K Fast</option><option value="hq">Anime4K HQ</option></select><label class="flex"><input type="checkbox" id="ip" ${c.interp ? 'checked' : ''}> Smooth motion</label></div></div>
-  <div class="box"><b>Anime fillers</b><label class="flex" style="margin-top:8px"><input type="checkbox" id="hf" ${c.hideFiller ? 'checked' : ''}> Hide pure filler episodes</label></div>
-  <div class="box"><b>Discord Rich Presence</b><div class="flex" style="margin-top:8px"><input class="in" id="dc" placeholder="Discord application client ID" value="${esc(c.discordId || '')}"></div></div>
-  <button class="btn" id="sv">Save settings</button>`; $('#view').appendChild(box); $('#a4').value = c.anime4k || 'off';
-  $('#sv').onclick = guard(async () => { await setCfg({ mpvPath: $('#mp').value.trim(), anime4k: $('#a4').value, interp: $('#ip').checked, hideFiller: $('#hf').checked, discordId: $('#dc').value.trim() }); toast('Saved'); }); };
+// (Playback / filler / Discord controls now live in Settings — the old appended boxes are retired.)
 
 // hero banner
-const _h = views.home; views.home = async () => { await _h(); if (tab !== 'home') return; const vv = $('#view'); if (!vv || !vv.querySelector('.homebar')) return; if ($('.feat')) return;
+const _h = views.home; views.home = async () => { await _h(); if (tab !== 'home') return; const vv = $('#view'); if (!vv || !vv.querySelector('.homebar')) return; if ($('.feat') || $('.hfeat')) return;
   // Single-provider mode already has its own hero from that provider's rows — never cover it with a Stremio one.
   try { const s = (S.settings && S.settings.selProv) || 'all'; if (s !== 'all') return; } catch {}
   try { const a = S.addons[0], c = (a.manifest.catalogs || []).find(c => !(c.extra || []).some(e => e.isRequired)), j = await api('stremio:catalog', a.base, c.type, c.id), m = j.metas.find(x => x.background && x.description);

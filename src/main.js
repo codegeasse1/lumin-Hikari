@@ -4,7 +4,7 @@ const cheerio = require('cheerio');
 
 const dataDir = () => app.getPath('userData');
 const storeFile = () => path.join(dataDir(), 'store.json');
-const DEFAULT = { addons: [], scrapers: [], nuvio: [], cs3: [], settings: { tmdbKey: '', hkAuto: true } };
+const DEFAULT = { addons: [], scrapers: [], nuvio: [], cs3: [], settings: { tmdbKey: '', hkAuto: true, hwOff: false, updChannel: 'stable', autoUpdate: true } };
 let store = DEFAULT;
 const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(), 'utf8')); store = { ...DEFAULT, ...saved, settings: { ...DEFAULT.settings, ...(saved.settings || {}) } }; } catch { store = { ...DEFAULT, settings: { ...DEFAULT.settings } }; } for (const k of ['addons', 'scrapers', 'nuvio', 'cs3']) if (!Array.isArray(store[k])) store[k] = [];
   // Reconcile: files downloaded earlier count as installed even if the flag was lost.
@@ -124,6 +124,10 @@ let catCache = {};
 try { catCache = JSON.parse(fs.readFileSync(catCacheFile(), 'utf8')) || {}; } catch { catCache = {}; }
 const catGet = (k) => { try { const e = catCache[k]; if (!e) return null; if (Date.now() - e.ts > 24 * 3600 * 1000) return null; return e.items; } catch { return null; } };
 const catSet = (k, items) => { try { catCache[k] = { ts: Date.now(), items: (items && items.slice ? items.slice(0, 60) : items) }; const ks = Object.keys(catCache); if (ks.length > 150) for (const kk of ks.slice(0, ks.length - 150)) delete catCache[kk]; fs.writeFileSync(catCacheFile(), JSON.stringify(catCache)); } catch {} };
+// Compare dotted versions: 1 if a>b, -1 if a<b, 0 if equal.
+const cmpVer = (a, b) => { const pa = String(a || '').split('.').map(Number), pb = String(b || '').split('.').map(Number); for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d > 0 ? 1 : -1; } return 0; };
+// Recursive byte size of a file or directory (missing paths = 0).
+const sizeOf = (p) => { try { const st = fs.statSync(p); if (st.isFile()) return st.size; let n = 0; for (const f of fs.readdirSync(p)) { try { n += sizeOf(path.join(p, f)); } catch {} } return n; } catch { return 0; } };
 
 // ---- Stremio addon protocol ----
 const stremio = {
@@ -600,6 +604,51 @@ Object.assign(handlers, {
     out.platform = process.platform; out.tmdbDeadKeys = tmdbDead(); out.tmdbKeyCount = tmdbKeys().length;
     return out;
   },
+  // App identity for Settings › Diagnostics.
+  'app:version': () => ({ version: app.getVersion(), electron: process.versions.electron, chrome: process.versions.chrome, node: process.version, platform: process.platform }),
+  // Check GitHub releases for a newer build. Stable = latest release; preview = newest non-draft (may be a prerelease).
+  'update:check': async (channel) => {
+    const cur = app.getVersion();
+    const ch = channel || store.settings.updChannel || 'stable';
+    const hdrs = { 'Accept': 'application/vnd.github+json' };
+    let rel = null;
+    if (ch === 'preview') {
+      const list = await (await http('https://api.github.com/repos/codegeasse1/lumin-Hikari/releases?per_page=5', { headers: hdrs, timeoutMs: 20000, tries: 2 })).json();
+      rel = (list || []).find(r => !r.draft) || null;
+    } else {
+      rel = await (await http('https://api.github.com/repos/codegeasse1/lumin-Hikari/releases/latest', { headers: hdrs, timeoutMs: 20000, tries: 2 })).json();
+    }
+    if (!rel || !rel.tag_name) throw new Error('No releases found');
+    const latest = String(rel.tag_name).replace(/^v/, '');
+    return { current: cur, latest, url: rel.html_url || '', update: cmpVer(latest, cur) > 0, notes: String(rel.body || '').slice(0, 2000) };
+  },
+  // Disk usage of everything the app stores, for Settings › Library.
+  'data:usage': () => {
+    const dd = dataDir();
+    const rows = [
+      ['Settings + library', path.join(dd, 'store.json')],
+      ['Catalogue cache', catCacheFile()],
+      ['CloudStream plugins', path.join(dd, 'cs3')],
+      ['Hikari extensions', path.join(dd, 'hikari')],
+      ['Nuvio scrapers', path.join(dd, 'nuvio')],
+      ['Torrent downloads', path.join(app.getPath('temp'), 'lumen-torrents')],
+    ].map(([label, p]) => ({ label, bytes: sizeOf(p) }));
+    return { items: rows, total: rows.reduce((n, r) => n + r.bytes, 0) };
+  },
+  // Clear cached data. 'cache' = catalogue cache; 'torrents' = partial torrent downloads.
+  'data:clear': async (kind) => {
+    if (kind === 'cache') { try { fs.unlinkSync(catCacheFile()); } catch {} try { catCache = {}; } catch {} return true; }
+    if (kind === 'torrents') {
+      try { if (wt) { await new Promise(r => { try { wt.destroy(() => r()); } catch { r(); } }); wt = null; wtServer = null; } } catch {}
+      try { fs.rmSync(path.join(app.getPath('temp'), 'lumen-torrents'), { recursive: true, force: true }); } catch {}
+      return true;
+    }
+    throw new Error('Unknown data type: ' + kind);
+  },
+  // Hardware acceleration toggle (takes effect after restart).
+  'hwaccel:get': () => !!store.settings.hwOff,
+  'hwaccel:set': (off) => { store.settings.hwOff = !!off; save(); return { restartRequired: true }; },
+  'app:restart': () => { try { app.relaunch(); } catch {} app.exit(0); return true; },
   // Nuvio catalogue rows (same concept as Hikari Android's NuvioScraper rows):
   // TMDB discover shelves; streams still resolve through installed Nuvio scrapers.
   'nuvio:rows': () => ([
@@ -629,6 +678,8 @@ Object.assign(handlers, {
   },
 });
 
+try { load(); } catch {}
+try { if (store.settings.hwOff && app.disableHardwareAcceleration) app.disableHardwareAcceleration(); } catch {}
 app.whenReady().then(async () => {
   load();
   if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} }
