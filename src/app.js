@@ -896,15 +896,17 @@ async function collectServers(meta, id, onOne, ep, gen) {
   const prov = isCS ? meta.src.slice(3) : isHK ? meta.src.slice(3) : null;
   const out = [], seenU = new Set();
   const key = (r) => r.url || r.externalUrl || ('tor:' + (r.infoHash || '') + ':' + (r.fileIdx || 0));
+  const errs = [];
+  const snap = () => { const s = [...out]; s.errors = [...errs]; return s; };
   const tag = (engine) => (rows) => {
     if (gen != null && gen !== window.__playGen) return; // stale race — drop
     const list = ((rows || []).filter(Boolean) || []).map(r => ({ ...r, engine: r.engine || engine })).filter(r => !r.error && key(r) && !seenU.has(key(r)));
     list.forEach(r => seenU.add(key(r)));
     out.push(...list);
-    try { onOne && onOne([...out]); } catch {}
+    try { onOne && onOne(snap()); } catch {}
   };
   const jobs = [];
-  const add = (engine, p) => jobs.push(Promise.race([p, new Promise(r => setTimeout(() => r([]), 45000))]).then(tag(engine)).catch(() => {}));
+  const add = (engine, label, p) => jobs.push(Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after 45s')), 45000))]).then(tag(engine)).catch((e) => { errs.push(label + ': ' + String((e && e.message) || e).slice(0, 140)); }));
   const q = meta.name || '';
   const seOf = (t, raw) => { const m = String(t || '').match(/S(\d+)\s*E(\d+)/i) || String(raw || '').match(/:(\d+):[^:]*$/); return m ? [(m[1] !== undefined && m[2] !== undefined) ? +m[1] : 1, m[2] !== undefined ? +m[2] : +m[1]] : [1, null]; };
   const [curSn, curEn] = seOf(ep && ep.title, (ep && ep.id) || id);
@@ -913,48 +915,48 @@ async function collectServers(meta, id, onOne, ep, gen) {
   // Direct (exact-episode) lookups first — fastest, always the right episode.
   let nuvioDirect = false;
   if (isCS) {
-    for (const n of tickedCs()) if (n === prov) add('cloudstream', api('cs:links', n, id));
+    for (const n of tickedCs()) if (n === prov) add('cloudstream', n, api('cs:links', n, id));
   } else if (isHK) {
-    for (const n of tickedHk()) if (n === prov) add('hikari', api('hk:streams', n, meta.id, id));
+    for (const n of tickedHk()) if (n === prov) add('hikari', n, api('hk:streams', n, meta.id, id));
   } else if (meta.src && String(meta.src).startsWith('tmdb:')) {
-    add('nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
+    add('nuvio', 'Nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
   } else if (meta.src) {
-    add('scraper', api('hikari:streams', meta.src, id));
+    add('scraper', meta.src, api('hikari:streams', meta.src, id));
   } else {
-    add('stremio', api('stremio:streams', type, id));
-    add('nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
+    add('stremio', 'Stremio', api('stremio:streams', type, id));
+    add('nuvio', 'Nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
   }
   // Same title everywhere else (title search → best match → same episode).
   if (q) {
     for (const n of tickedCs()) {
       if (isCS && n === prov) continue;
-      add('cloudstream', (async () => {
-        const res = await api('cs:search', n, q); const b = bestOf(res); if (!b) return [];
+      add('cloudstream', n, (async () => {
+        const res = await api('cs:search', n, q); const b = bestOf(res); if (!b) { errs.push(n + ': no match'); return []; }
         if (type === 'movie') return api('cs:links', n, b.id);
-        const d = await api('cs:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) return [];
+        const d = await api('cs:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) { errs.push(n + ': episode not found'); return []; }
         return api('cs:links', n, t.id);
-      })().catch(() => []));
+      })());
     }
     for (const n of tickedHk()) {
       if (isHK && n === prov) continue;
-      add('hikari', (async () => {
-        const res = await api('hk:search', n, q); const b = bestOf(res); if (!b) return [];
+      add('hikari', n, (async () => {
+        const res = await api('hk:search', n, q); const b = bestOf(res); if (!b) { errs.push(n + ': no match'); return []; }
         if (type === 'movie') return api('hk:streams', n, b.id, undefined);
-        const d = await api('hk:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) return [];
+        const d = await api('hk:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) { errs.push(n + ': episode not found'); return []; }
         return api('hk:streams', n, b.id, t.id);
-      })().catch(() => []));
+      })());
     }
     for (const s of (S.scrapers || [])) {
       if (!isCS && !isHK && meta.src === s.name) continue;
-      add('scraper', (async () => {
-        const res = await api('hikari:search', s.name, q); const b = bestOf(res); if (!b) return [];
+      add('scraper', s.name, (async () => {
+        const res = await api('hikari:search', s.name, q); const b = bestOf(res); if (!b) { errs.push(s.name + ': no match'); return []; }
         const list = await api('hikari:episodes', s.name, b.id);
         if (type === 'movie') return api('hikari:streams', s.name, ((list || [])[0] || {}).id || b.id);
-        const t = matchEpNo(list, curEn); if (!t) return [];
+        const t = matchEpNo(list, curEn); if (!t) { errs.push(s.name + ': episode not found'); return []; }
         return api('hikari:streams', s.name, t.id);
-      })().catch(() => []));
+      })());
     }
-    for (const a of (S.addons || [])) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search'))) add('stremio', (async () => {
+    for (const a of (S.addons || [])) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search'))) add('stremio', a.manifest.name + ' search', (async () => {
       const j = await api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q));
       const metas = (j.metas || []).slice(0, 2), all = [];
       for (const mm of metas) {
@@ -964,17 +966,18 @@ async function collectServers(meta, id, onOne, ep, gen) {
         } catch {}
       }
       return all;
-    })().catch(() => []));
-    if (!nuvioDirect) add('nuvio', (async () => {
+    })());
+    if (!nuvioDirect) add('nuvio', 'Nuvio', (async () => {
       let tid = null;
       const m1 = String(id || '').match(/^tmdb:(\d+)/) || String(meta.src || '').match(/^tmdb:(\d+)/);
       if (m1) tid = m1[1]; else if (meta.tmdb) tid = meta.tmdb;
-      else { try { const f = await api('meta:full', q, type, meta.year); tid = f && (f.id || (f.meta && f.meta.tmdb)); } catch {} }
-      if (!tid) return [];
+      else { try { const f = await api('meta:full', q, type, meta.year); tid = f && (f.id || (f.meta && f.meta.tmdb)); } catch (e) { errs.push('Nuvio: title lookup failed'); } }
+      if (!tid) { errs.push('Nuvio: no TMDB id'); return []; }
       return api('nuvio:streams', type, type === 'movie' ? `tmdb:${tid}` : `tmdb:${tid}:${curSn || 1}:${curEn || 1}`);
-    })().catch(() => []));
+    })());
   }
   await Promise.race([Promise.all(jobs), new Promise(r => setTimeout(r, 60000))]);
+  out.errors = errs;
   return out;
 }
 
@@ -1037,7 +1040,7 @@ async function openServers(meta, eps, epIdx) {
     $('#srvchips').innerHTML = srvChipsHtml(servers, f, 'srv');
     srvBindChips($('#srvchips'), servers, f, render, 'srv');
     const vis = groups.map(g => ({ g: g.name, rows: g.rows.filter(s => srvOk(s, f)) })).filter(x => x.rows.length);
-    $('#srvlist').innerHTML = (vis.length ? vis.map(({ g, rows }) => `<div class="drg"><span class="sav sm" style="background:${avColor(g)}">${esc(g.slice(0, 1).toUpperCase())}</span><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>` + rows.map(s => srvRowHtml(s, servers.indexOf(s), -1)).join('')).join('') : (done ? '<div class="empty">No streams found for this filter. Try All — or reopen in a bit, sources load in the background.</div>' : '<div class="empty">Asking every source…</div>'))
+    $('#srvlist').innerHTML = (vis.length ? vis.map(({ g, rows }) => `<div class="drg"><span class="sav sm" style="background:${avColor(g)}">${esc(g.slice(0, 1).toUpperCase())}</span><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>` + rows.map(s => srvRowHtml(s, servers.indexOf(s), -1)).join('')).join('') : (done ? '<div class="empty">No streams found for this filter. Try All — or reopen in a bit, sources load in the background.</div>' + ((servers.errors || []).length ? '<div class="mute" style="text-align:center;padding:6px 18px 14px">Tried: ' + esc((servers.errors || []).slice(0, 6).join(' · ')) + '</div>' : '') : '<div class="empty">Asking every source…</div>'))
       + (done ? '' : `<div class="mute" style="text-align:center;padding:10px">${servers.length} found so far…</div>`);
     $('#srvlist').querySelectorAll('.srow').forEach(el => el.onclick = () => playFromList(servers, +el.dataset.i, epTitle, meta, eps, curEp));
   };
@@ -1052,6 +1055,19 @@ async function openServers(meta, eps, epIdx) {
     const mh = $('#srvmeta');
     if (mh) mh.textContent = [full.meta.rating ? '★ ' + Number(full.meta.rating).toFixed(1) : '', full.meta.year || meta.year || '', full.meta.runtime ? fmtMin(full.meta.runtime) : '', ...((full.meta.genres || []).slice(0, 4))].filter(Boolean).join(' · ');
   }).catch(() => {});
+  // Engines may be down (cold start / crash) — kick and wait for providers
+  // (bounded); otherwise every source comes back empty and the page says zero.
+  try { ensureEngines(); } catch {}
+  const hasSrc = () => (S.csProviders || []).length || (S.hkProviders || []).length || (S.addons || []).length || (S.scrapers || []).length || ((S.nuvio || []).some(r => (r.scrapers || []).some(s => s.installed)));
+  if (!hasSrc() && tab === 'servers') {
+    const sl = $('#srvlist'); if (sl) sl.innerHTML = '<div class="empty">Starting engines…</div>';
+    for (let i = 0; i < 15 && tab === 'servers' && !hasSrc(); i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      try { const a = await api('cs:status').catch(() => null); if (a && a.providers) S.csProviders = a.providers; if (a) S.csRunning = !!a.running; if (a && a.errors) S.csErrors = a.errors; } catch {}
+      try { const b = await api('hk:status').catch(() => null); if (b && b.providers) S.hkProviders = b.providers; if (b) S.hkRunning = !!b.running; if (b && b.errors) S.hkErrors = b.errors; } catch {}
+    }
+    if (tab !== 'servers') return;
+  }
   servers = await collectServers(meta, ep.id, (live) => { servers = live; if (tab === 'servers') render(); }, ep);
   done = true; if (tab === 'servers') render();
   // Expose the finished list to the player drawer even if the user already pressed play.
@@ -1267,6 +1283,7 @@ function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
 async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos) {
   if (!list || !list.length) return toast('No streams found.');
   const gen = (genOpt == null) ? ++window.__playGen : genOpt;
+  window.__playedOnce = false; // new playback: splash allowed again until first frame
   const bg = (meta && (meta.backdrop || meta.poster)) || '';
   const ctx = window.__playerCtx = { servers: [...list], tried: list.map(() => false), sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0, playing: null, collecting: !!(window.__playerCtx && window.__playerCtx.collecting), gen };
   stallTouch();
@@ -1453,6 +1470,7 @@ window.openPlayerEpisodes = () => {
 async function playEpisode(i) {
   const c0 = window.__playerCtx; if (!c0 || !c0.eps || !c0.eps[i]) return;
   const gen = ++window.__playGen; // new episode invalidates everything pending
+  window.__playedOnce = false; // new episode: splash allowed again until first frame
   const ep = c0.eps[i];
   const title = ep.title || c0.meta.name;
   const ctx = window.__playerCtx = { servers: [], tried: [], sidx: 0, title, meta: c0.meta, eps: c0.eps, epIdx: i, playing: null, collecting: true, gen };
@@ -1479,8 +1497,8 @@ async function playEpisode(i) {
     }
   } catch (e) { if (gen === window.__playGen) toast(e.message); }
 }
-vid.onplaying = () => { stallTouch(); ploadHide(); };
-vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
+vid.onplaying = () => { window.__playedOnce = true; stallTouch(); ploadHide(); };
+vid.onwaiting = () => { if (!vid.ended && !window.__playedOnce) ploadShow(null, null, 'Buffering…'); };
 let closePlayer = () => { window.__playGen = (window.__playGen || 0) + 1; try { playToken++; } catch {} vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; const ab = $('#paudbtn'); if (ab) ab.textContent = 'Audio'; } catch {} try { closePops(); } catch {} try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {} window.__playerCtx = null; $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
 const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
