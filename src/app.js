@@ -212,29 +212,22 @@ async function enrichHero(item) {
 
 async function viewHome() {
   const v = $('#view');
-  // Fast path: parked DOM from the same provider set → restore instantly.
+  // Fast path: this exact home view was parked when you left the tab → put it
+  // back instantly, no refetch. A screen that already shows rows is never
+  // auto-reloaded, so tab-switching is always instant.
   if (homeAlive && homeAlive.key === homeKey() && homeAlive.holder) {
-    let ok = false;
-    try {
-      try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); if (st && st.errors) S.csErrors = st.errors; } catch {}
-      try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); if (st && st.errors) S.hkErrors = st.errors; } catch {}
-      ok = homeSig() === homeAlive.sig;
-    } catch {}
-    if (ok) {
-      const stash = homeAlive; homeAlive = null;
-      v.onscroll = null;
-      v.innerHTML = '';
-      v.append(...stash.holder.childNodes);
-      v.scrollTop = stash.scroll || 0;
-      try { window.__heroRestart && window.__heroRestart(); } catch {}
-      armPoll();
-      return;
-    }
-    homeAlive = null; // engines changed while away — full reload below
+    const stash = homeAlive; homeAlive = null;
+    v.onscroll = null;
+    v.innerHTML = '';
+    v.append(...stash.holder.childNodes);
+    v.scrollTop = stash.scroll || 0;
+    try { window.__heroRestart && window.__heroRestart(); } catch {}
+    armPoll();
+    return;
   }
   // One load at a time: a second request queues behind the running one instead
   // of wiping its DOM mid-flight (that wipe-and-discard loop was the freeze).
-  if (homeLoading) { homeQueued = true; window.__feedGen++; return; }
+  if (homeLoading) { homeQueued = true; return; }
   homeLoading = true;
   setTimeout(() => { try { if (homeLoading) { homeLoading = false; if (homeQueued && tab === 'home') { homeQueued = false; views.home(); } } } catch {} }, 120000); // failsafe
   v.onscroll = null;
@@ -486,6 +479,9 @@ async function viewHome() {
         const jobs = (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).map(c => live(stLoader(a, c)(1), 12000, a.manifest.name).then(items => paint1(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c))).catch(() => {}));
         await Promise.allSettled(jobs);
         finishFeed(a.manifest.name || 'addon', '');
+      } else {
+        feedMore = false;
+        rows.innerHTML = '<div class="empty">That addon is no longer installed — pick another one.</div>';
       }
     } else if (kind === 'nv') {
       // Nuvio providers get TMDB catalogue shelves (like Hikari Android); streams resolve via the scrapers.
@@ -495,14 +491,18 @@ async function viewHome() {
         const jobs = (defs || []).map(def => live(api('nuvio:catalog', def.id, 1), 12000, 'Nuvio').then(items => paint1(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, (items || []).map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })))).catch(() => {}));
         await Promise.allSettled(jobs);
         finishFeed((prov && prov.name) || 'Nuvio', '');
-      } catch {}
+      } catch (e) { finishFeed((prov && prov.name) || 'Nuvio', ''); }
     } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
       if (p && p.hasMainPage) {
         const jobs = (p.mainPage || []).map(mp => live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 12000, p.name).then(rs => { if (!feedOk()) return; for (const r of ((rs || []).filter(r => r.items && r.items.length)).slice(0, 4)) { if (painted >= MAXR || !feedOk()) return; paint1(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } }).catch(() => {}));
         await Promise.allSettled(jobs);
         finishFeed(p.name, 'cs');
       } else {
-        rows.innerHTML = `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
+        feedMore = false;
+        const fail = csFailFor(id);
+        rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`
+          : (S.csRunning ? `<div class="empty">Couldn't load ${esc(id)} — no catalogue from this provider.</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`
+            : `<div class="empty">Engine starting… rows fill in automatically.</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`);
       }
     } else if (kind === 'hk') {
       const liveP = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
@@ -511,9 +511,11 @@ async function viewHome() {
         await Promise.allSettled(jobs);
         finishFeed(liveP.name, 'hk');
       } else {
+        feedMore = false;
         const fail = hkFailFor(id);
         rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
-          : `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`;
+          : (S.hkRunning ? `<div class="empty">Couldn't load ${esc(id)} — no catalogue from this provider.</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
+            : `<div class="empty">Engine starting… rows fill in automatically.</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`);
       }
     } else {
       rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
@@ -554,7 +556,14 @@ function armPoll() {
         if ((csDown || hkDown) && !startingEngines) ensureEngines();
       } catch {}
     } catch {}
-    if (sig() !== last) { last = sig(); const st = $('#view') ? $('#view').scrollTop : 0; try { await views.home(); } catch {} const nv = $('#view'); if (nv) nv.scrollTop = st; }
+    if (sig() !== last) {
+      last = sig();
+      // Never auto-wipe a screen that already shows rows — that's what made
+      // home "load catalogue again" on every return. Rowless views (loading /
+      // failed / starting) still reload so they fill in on their own.
+      try { const r = $('#view') ? $('#view').querySelector('#rows') : null; if (r && r.querySelector('.row')) return; } catch {}
+      const st = $('#view') ? $('#view').scrollTop : 0; try { await views.home(); } catch {} const nv = $('#view'); if (nv) nv.scrollTop = st;
+    }
   }, 4000);
 }
 
@@ -1833,6 +1842,11 @@ const homeSig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S
 const stashHome = () => {
   try {
     const v = $('#view'); if (!v || tab !== 'home' || !v.querySelector('.homebar')) return;
+    // Never park a view that never loaded rows — restoring a parked
+    // "Loading…" screen is a guaranteed stuck screen on return.
+    // NOTE: real rows are `#rows .row` in BOTH feed paths (single-provider
+    // push() sets no data-rowwrap — only pushLive does).
+    if (!v.querySelector('#rows .row')) { homeAlive = null; return; }
     try { clearInterval(window.__heroT); } catch {} window.__heroT = null;
     const holder = document.createElement('div');
     holder.append(...v.childNodes);
