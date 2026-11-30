@@ -11,7 +11,7 @@ play = async (s, title) => {
     catch (e) { return toast(e.message); }
   }
   ctx.url = s.url; await origPlay(s, title);
-  const saved = LS.get('lumen:pos', {})[s.url];
+  const saved = LS.get('hikari:pos', {})[s.url];
   if (saved && saved.pos > 20) vid.addEventListener('loadedmetadata', () => { vid.currentTime = saved.pos; toast('Resumed at ' + fmt(saved.pos)); }, { once: true });
   lastSave = 0;
 };
@@ -19,18 +19,19 @@ play = async (s, title) => {
 let lastSave = 0;
 vid.addEventListener('timeupdate', () => {
   if (!ctx.url || Date.now() - lastSave < 5000 || !vid.duration) return; lastSave = Date.now();
-  const all = LS.get('lumen:pos', {}); all[ctx.url] = { pos: vid.currentTime };
-  LS.set('lumen:pos', all);
+  const all = LS.get('hikari:pos', {}); all[ctx.url] = { pos: vid.currentTime };
+  LS.set('hikari:pos', all);
   if (!ctx.meta || !ctx.meta.id) return;
-  const lib = LS.get('lumen:cw', []).filter(x => x.meta?.id !== ctx.meta.id);
+  const lib = LS.get('hikari:cw', []).filter(x => x.meta?.id !== ctx.meta.id);
   if (vid.currentTime / vid.duration < 0.95) lib.unshift({ meta: { id: ctx.meta.id, type: ctx.meta.type, name: ctx.meta.name, poster: ctx.meta.poster, base: ctx.meta.base, src: ctx.meta.src }, ep: ctx.title, pct: vid.currentTime / vid.duration, t: Date.now() });
-  LS.set('lumen:cw', lib.slice(0, 20));
+  LS.set('hikari:cw', lib.slice(0, 20));
 });
 
 views.home = async () => {
-  await origHome(); if (tab !== 'home') return;
-  const v = $('#view'); if (!v || !v.querySelector('.homebar')) return; // view was replaced — never inject home blocks elsewhere
-  const cw = LS.get('lumen:cw', []), fav = LS.get('lumen:fav', []);
+  const hg = window.__homeGen = (window.__homeGen || 0) + 1;
+  await origHome(); if (hg !== window.__homeGen || tab !== 'home') return; // stale render — never touch the new tree
+  const v = $('#view'); if (!v || !document.body.contains(v) || !v.querySelector('.homebar')) return; // view was replaced — never inject home blocks elsewhere
+  const cw = LS.get('hikari:cw', []), fav = LS.get('hikari:fav', []);
   const cwx = (m) => `${esc((m.src || '') + '|' + m.id)}`;
   const sect = (t, items, prog, key) => items.length ? `<div class="rowhead"><h2><span class="racc"></span>${t}</h2><span class="sp"></span>${key === 'cw' ? '<button class="shall" id="cwclear">Clear all</button><button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button>' : ''}</div><div class="row cwrow">${items.map(x => {
     const m = x.meta || x;
@@ -43,17 +44,22 @@ views.home = async () => {
   pre.querySelectorAll('[data-rnav]').forEach(b => b.onclick = () => { const row = b.closest('.rowhead').nextElementSibling; if (row && row.scrollBy) row.scrollBy({ left: row.clientWidth * 0.8 * +b.dataset.rnav, behavior: 'smooth' }); });
   if (!pre.innerHTML) return;
   const feat = v.querySelector('.feat');
-  if (feat && feat.nextSibling) v.insertBefore(pre, feat.nextSibling); else v.insertBefore(pre, v.children[1]); bindCards(pre);
+  // insertBefore with a detached sibling or undefined reference throws — fall back to append.
+  try {
+    if (feat && feat.nextSibling && feat.nextSibling.parentNode === v) v.insertBefore(pre, feat.nextSibling);
+    else v.insertBefore(pre, v.children[1] || null);
+  } catch { try { v.appendChild(pre); } catch {} }
+  bindCards(pre);
   const cc = pre.querySelector('#cwclear');
-  if (cc) cc.onclick = () => { LS.set('lumen:cw', []); const h = pre.querySelector('.rowhead'), r = h ? h.nextElementSibling : null; if (h) h.remove(); if (r && r.classList.contains('cwrow')) r.remove(); toast('Continue watching cleared'); };
-  pre.querySelectorAll('.cwx').forEach(x => x.onclick = (e) => { e.stopPropagation(); const k = x.dataset.cwk; LS.set('lumen:cw', LS.get('lumen:cw', []).filter(y => ((y.meta || {}).src || '') + '|' + ((y.meta || {}).id) !== k)); const cardEl = x.closest('.cwcard'); if (cardEl) cardEl.remove(); const row = pre.querySelector('.cwrow'); if (row && !row.querySelector('.cwcard')) { const h = pre.querySelector('.rowhead'); if (h) h.remove(); row.remove(); } });
+  if (cc) cc.onclick = () => { LS.set('hikari:cw', []); const h = pre.querySelector('.rowhead'), r = h ? h.nextElementSibling : null; if (h) h.remove(); if (r && r.classList.contains('cwrow')) r.remove(); toast('Continue watching cleared'); };
+  pre.querySelectorAll('.cwx').forEach(x => x.onclick = (e) => { e.stopPropagation(); const k = x.dataset.cwk; LS.set('hikari:cw', LS.get('hikari:cw', []).filter(y => ((y.meta || {}).src || '') + '|' + ((y.meta || {}).id) !== k)); const cardEl = x.closest('.cwcard'); if (cardEl) cardEl.remove(); const row = pre.querySelector('.cwrow'); if (row && !row.querySelector('.cwcard')) { const h = pre.querySelector('.rowhead'); if (h) h.remove(); row.remove(); } });
 };
 
 const origDetail = openDetail;
 openDetail = async (m) => { await origDetail(m); const hero = document.querySelector('.dhero > div:last-child') || document.querySelector('.hero > div:last-child'); if (!hero) return;
-  const isFav = () => LS.get('lumen:fav', []).some(x => x.id === m.id), b = document.createElement('button');
+  const isFav = () => LS.get('hikari:fav', []).some(x => x.id === m.id), b = document.createElement('button');
   b.className = 'btn ghost'; b.style.margin = '8px 0 0 10px'; const set = () => b.textContent = isFav() ? '✓ In My list' : '+ My list'; set();
-  b.onclick = () => { let f = LS.get('lumen:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [m, ...f]; LS.set('lumen:fav', f); set(); };
+  b.onclick = () => { let f = LS.get('hikari:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [m, ...f]; LS.set('hikari:fav', f); set(); };
   const w = $('#watch'); (w ? w.parentNode : hero).insertBefore(b, w ? w.nextSibling : hero.querySelector('h2')); };
 
 // Player extras: PiP, stats, subtitle import, subtitle style.
@@ -71,5 +77,5 @@ file.onchange = async () => { const f = file.files[0]; if (!f) return; let t = a
   $('#psub').add(new Option(f.name, vid.textTracks.length - 1)); tr.addEventListener('load', () => { [...vid.textTracks].forEach((x, i) => x.mode = i === vid.textTracks.length - 1 ? 'showing' : 'disabled'); }); $('#psub').value = vid.textTracks.length - 1; setTimeout(() => $('#psub').onchange({ target: $('#psub') }), 200); setTimeout(() => { try { refreshSubSelect(); } catch {} }, 600); };
 document.addEventListener('keydown', (e) => { if ($('#player').hidden) return; const k = e.key.toLowerCase(); if (k === 'i') stat.style.display = stat.style.display === 'none' ? 'block' : 'none'; if (k === 'p') vid.requestPictureInPicture().catch(() => {}); if (k === 'v') [...vid.textTracks].forEach(t => t.mode = t.mode === 'showing' ? 'disabled' : 'showing'); });
 const styleEl = document.createElement('style'); document.head.appendChild(styleEl);
-const applySub = () => { const o = LS.get('lumen:sub', { size: 100, color: '#ffffff', bg: 0.6 }); const hex = Math.round(o.bg * 255).toString(16).padStart(2, '0'); styleEl.textContent = `video::cue{font-size:${o.size}%;color:${o.color};background:#000000${hex};}`; return o; }; applySub();
+const applySub = () => { const o = LS.get('hikari:sub', { size: 100, color: '#ffffff', bg: 0.6 }); const hex = Math.round(o.bg * 255).toString(16).padStart(2, '0'); styleEl.textContent = `video::cue{font-size:${o.size}%;color:${o.color};background:#000000${hex};}`; return o; }; applySub();
 // (Subtitle controls now live in Settings › Subtitles — the old appended box is retired.)

@@ -276,7 +276,7 @@ const nuvio = {
   async run(base, scraper, tmdbId, type, season, episode) {
     const id = scraper.id;
     let file = nuvioFile(base, id);
-    // Backward compatibility for providers installed by older Lumen builds.
+    // Backward compatibility for providers installed by older Hikari builds.
     if (!fs.existsSync(file) && fs.existsSync(nuvioLegacyFile(id))) file = nuvioLegacyFile(id);
     if (!fs.existsSync(file)) throw new Error('Provider source is missing; uninstall and reinstall it');
     const code = fs.readFileSync(file, 'utf8');
@@ -292,7 +292,7 @@ const nuvio = {
     const safeRequire = (name) => {
       switch (name) {
         case 'cheerio': case 'cheerio-without-node-native': case 'react-native-cheerio': return nuvioCheerio;
-        case 'crypto-js': if (CryptoJS) return CryptoJS; throw new Error('crypto-js is unavailable; install Lumen dependencies again');
+        case 'crypto-js': if (CryptoJS) return CryptoJS; throw new Error('crypto-js is unavailable; install Hikari dependencies again');
         case 'axios': return providerAxios;
         case 'crypto': case 'node:crypto': return nodeCrypto;
         case 'url': case 'node:url': return nodeUrl;
@@ -631,7 +631,7 @@ Object.assign(handlers, {
       ['CloudStream plugins', path.join(dd, 'cs3')],
       ['Hikari extensions', path.join(dd, 'hikari')],
       ['Nuvio scrapers', path.join(dd, 'nuvio')],
-      ['Torrent downloads', path.join(app.getPath('temp'), 'lumen-torrents')],
+      ['Torrent downloads', path.join(app.getPath('temp'), 'hikari-torrents')],
     ].map(([label, p]) => ({ label, bytes: sizeOf(p) }));
     return { items: rows, total: rows.reduce((n, r) => n + r.bytes, 0) };
   },
@@ -640,7 +640,7 @@ Object.assign(handlers, {
     if (kind === 'cache') { try { fs.unlinkSync(catCacheFile()); } catch {} try { catCache = {}; } catch {} return true; }
     if (kind === 'torrents') {
       try { if (wt) { await new Promise(r => { try { wt.destroy(() => r()); } catch { r(); } }); wt = null; wtServer = null; } } catch {}
-      try { fs.rmSync(path.join(app.getPath('temp'), 'lumen-torrents'), { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(path.join(app.getPath('temp'), 'hikari-torrents'), { recursive: true, force: true }); } catch {}
       return true;
     }
     throw new Error('Unknown data type: ' + kind);
@@ -680,11 +680,20 @@ Object.assign(handlers, {
 
 try { load(); } catch {}
 try { if (store.settings.hwOff && app.disableHardwareAcceleration) app.disableHardwareAcceleration(); } catch {}
+// One-time move from the Lumen era: the product rename changes the userData
+// folder, so copy the old library/settings/extensions over on first boot.
+try {
+  const cur = dataDir(), old = path.join(path.dirname(cur), 'Lumen');
+  if (old !== cur && !fs.existsSync(path.join(cur, 'store.json')) && fs.existsSync(path.join(old, 'store.json'))) {
+    fs.cpSync(old, cur, { recursive: true });
+    logInfo('Migrated library from Lumen data folder.');
+  }
+} catch (e) { logErr('data migration:', e.message); }
 app.whenReady().then(async () => {
   load();
   if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} }
   for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, async (_, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (e) { if (!/no match|not found|No .* found|no streams/i.test(e.message || '')) logErr(`[${ch}]`, e.message); return { ok: false, error: e.message }; } });
-  logInfo('Lumen started. TMDB keys available:', tmdbKeys().length);
+  logInfo('Hikari started. TMDB keys available:', tmdbKeys().length);
   setupHeaders();
   const win = new BrowserWindow({ width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#07080b', titleBarStyle: 'hidden', titleBarOverlay: { color: '#07080b', symbolColor: '#e8eaf0', height: 40 }, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
   win.setMenuBarVisibility(false); win.loadFile(path.join(__dirname, 'index.html'));
@@ -697,7 +706,7 @@ let wt = null, wtServer = null;
 handlers['torrent:start'] = async (infoHash, fileIdx, trackers) => {
   if (!wt) { const { default: WebTorrent } = await import('webtorrent'); wt = new WebTorrent(); wtServer = wt.createServer(); await new Promise(r => wtServer.listen(0, '127.0.0.1', r)); }
   const magnet = `magnet:?xt=urn:btih:${infoHash}` + (trackers || []).map(t => '&tr=' + encodeURIComponent(t)).join('');
-  const torrent = wt.get(infoHash) || await new Promise((res, rej) => { const t = wt.add(magnet, { path: path.join(app.getPath('temp'), 'lumen-torrents') }); t.once('ready', () => res(t)); t.once('error', rej); setTimeout(() => rej(new Error('Torrent metadata timed out (no peers?)')), 45000); });
+  const torrent = wt.get(infoHash) || await new Promise((res, rej) => { const t = wt.add(magnet, { path: path.join(app.getPath('temp'), 'hikari-torrents') }); t.once('ready', () => res(t)); t.once('error', rej); setTimeout(() => rej(new Error('Torrent metadata timed out (no peers?)')), 45000); });
   const vids = torrent.files.filter(f => /\.(mp4|mkv|webm|avi|mov|m4v)$/i.test(f.name));
   const file = (fileIdx != null && torrent.files[fileIdx]) || vids.sort((a, b) => b.length - a.length)[0];
   if (!file) throw new Error('No video file in torrent');
@@ -714,7 +723,7 @@ app.whenReady().then(() => session.defaultSession.webRequest.onHeadersReceived({
 }));
 handlers['mpv:play'] = (o) => {
   const st = store.settings, sh = path.join(__dirname, 'shaders').replace('app.asar', 'app.asar.unpacked'), sep = process.platform === 'win32' ? ';' : ':';
-  const S = (n) => path.join(sh, n + '.glsl'), args = [o.url, '--force-media-title=' + (o.title || 'Lumen'), '--start=' + Math.floor(o.pos || 0), '--keep-open=yes'];
+  const S = (n) => path.join(sh, n + '.glsl'), args = [o.url, '--force-media-title=' + (o.title || 'Hikari'), '--start=' + Math.floor(o.pos || 0), '--keep-open=yes'];
   for (const [k, v] of Object.entries(o.headers || {})) { if (k && v != null) args.push(`--http-header-fields-append=${String(k).replace(/[\r\n]/g, '')}: ${String(v).replace(/[\r\n]/g, '')}`); }
   for (const s of o.subs || []) args.push('--sub-file=' + s);
   const mode = st.anime4k || 'off';
@@ -771,7 +780,7 @@ async function _csStart() {
     // Engine ships separately from the first launch: Stremio/Hikari/Nuvio already work.
     // This error is shown in Extensions with a one-click setup hint, never a JDK prompt.
     logErr('CloudStream engine args file not found (bundled cs-engine missing?). Stremio, Hikari and Nuvio already work.');
-    throw new Error('CloudStream engine files are missing from this install — reinstall Lumen. Stremio, Hikari and Nuvio already work.');
+    throw new Error('CloudStream engine files are missing from this install — reinstall Hikari. Stremio, Hikari and Nuvio already work.');
   }
   csErr = ''; csBuf = '';
   const p = spawn(javaBin(), ['@' + args], { cwd: cwd || path.dirname(args), stdio: ['pipe', 'pipe', 'pipe'] }); csProc = p;
@@ -830,7 +839,7 @@ const csItem = (provider) => (t) => { const j = t.json || {}; return { id: j.url
 handlers['cs:start'] = csStart;
 handlers['cs:stop'] = () => { csWant = false; if (csProc) csProc.kill(); return true; };
 handlers['cs:status'] = () => ({ running: !!csProc, providers: csProviders, errors: csLoadErrors.slice(-10), err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
-handlers['cs:search'] = async (provider, q) => (await csCall('search', { provider, query: q, page: 1 })).map(csItem(provider));
+handlers['cs:search'] = async (provider, q, page) => (await csCall('search', { provider, query: q, page: Math.max(1, page || 1) })).map(csItem(provider));
 handlers['cs:main'] = async (provider, name, data, horiz, page) => {
   const k = `cs:${provider}|${name}|${data}|${page || 1}`;
   try { const rs = (await csCall('main', { provider, page: page || 1, name, data, horizontalImages: !!horiz })).map(r => ({ name: r.name, items: r.list.map(csItem(provider)) })); catSet(k, rs); return rs; }
@@ -996,7 +1005,7 @@ async function _hkStart() {
   const lib = (st.hikariLib && fs.existsSync(st.hikariLib) && st.hikariLib)
     || bundledHkLib()
     || (path.join(__dirname, '..', 'hikari-runner', 'build', 'install', 'hikari-runner', 'lib')).replace('app.asar', 'app.asar.unpacked');
-  if (!fs.existsSync(lib)) { logErr('Hikari runner lib missing at', lib, '(bundled hikari-runner missing?)'); throw new Error('Hikari engine files are missing from this install — reinstall Lumen.'); }
+  if (!fs.existsSync(lib)) { logErr('Hikari runner lib missing at', lib, '(bundled hikari-runner missing?)'); throw new Error('Hikari engine files are missing from this install — reinstall Hikari.'); }
   hkErr = ''; hkBuf = ''; hkErrors = [];
   const csLib = csLibDir();
   const cs3dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(cs3dir, { recursive: true });
@@ -1075,7 +1084,7 @@ handlers['hk:catalog'] = async (provider, catalogId, page) => {
   try { const items = (await hkCall('catalog', { provider, catalogId, page: page || 1 })).map(hkItem(provider)); catSet(k, items); return items; }
   catch (e) { const c = catGet(k); if (c) return c; throw e; }
 };
-handlers['hk:search'] = async (provider, q) => (await hkCall('search', { provider, query: q, page: 1 })).map(hkItem(provider));
+handlers['hk:search'] = async (provider, q, page) => (await hkCall('search', { provider, query: q, page: Math.max(1, page || 1) })).map(hkItem(provider));
 handlers['hk:details'] = async (provider, mediaId) => {
   const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };
   const meta = await hkCall('meta', { provider, media: m }); keep(hkMedia, provider + '|' + mediaId, meta);

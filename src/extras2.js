@@ -58,17 +58,18 @@ const _h = views.home; views.home = async () => { await _h(); if (tab !== 'home'
   // Single-provider mode already has its own hero from that provider's rows — never cover it with a Stremio one.
   try { const s = (S.settings && S.settings.selProv) || 'all'; if (s !== 'all') return; } catch {}
   try { const a = S.addons[0], c = (a.manifest.catalogs || []).find(c => !(c.extra || []).some(e => e.isRequired)), j = await api('stremio:catalog', a.base, c.type, c.id), m = j.metas.find(x => x.background && x.description);
-  if (m) { const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${m.background}')`; f.innerHTML = `<div><h1>${esc(m.name)}</h1><p>${esc(m.description)}</p><button class="btn">▶ Watch</button></div>`; f.querySelector('button').onclick = () => openDetail({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: a.base }); $('#view').insertBefore(f, $('#view').children[1]); } } catch {} };
+  if (m) { const f = document.createElement('div'); f.className = 'feat'; f.style.backgroundImage = `url('${m.background}')`; f.innerHTML = `<div><h1>${esc(m.name)}</h1><p>${esc(m.description)}</p><button class="btn">▶ Watch</button></div>`; f.querySelector('button').onclick = () => openDetail({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: a.base }); const vv = $('#view'); if (vv && document.body.contains(vv)) { try { vv.insertBefore(f, vv.children[1] || null); } catch { try { vv.appendChild(f); } catch {} } } } } catch {} };
 
 // Server-list playback also feeds resume / Discord (single-play wrappers miss it).
 const _pfl = playFromList; playFromList = async (...a) => {
+  const g0 = window.__playGen;
   const r = await _pfl(...a);
   try {
     const c = window.__playerCtx;
-    if (c) {
+    if (c && g0 === window.__playGen && c.gen === window.__playGen) {
       ctx.s = c.servers[c.sidx]; ctx.t = c.title; ctx.url = vid.currentSrc || ctx.url; ctx.meta = c.meta;
       api('rpc:set', { details: c.meta?.name || c.title, state: c.title, image: c.meta?.poster }).catch(() => {});
-      const saved = LS.get('lumen:pos', {})[ctx.url];
+      const saved = LS.get('hikari:pos', {})[ctx.url];
       if (saved && saved.pos > 20) { vid.currentTime = saved.pos; toast('Resumed at ' + fmt(saved.pos)); }
     }
   } catch {}

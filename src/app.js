@@ -1,4 +1,11 @@
-const $ = (s, r = document) => r.querySelector(s), api = window.lumen.call;
+const $ = (s, r = document) => r.querySelector(s), api = window.hikari.call;
+// One-time library migration from the Lumen era (localStorage keys renamed).
+try {
+  for (const k of ['fav', 'cw', 'pos', 'sub']) {
+    const o = 'lumen:' + k, n = 'hikari:' + k;
+    if (localStorage.getItem(n) == null && localStorage.getItem(o) != null) localStorage.setItem(n, localStorage.getItem(o));
+  }
+} catch {}
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let S = null, tab = 'home';
 const toast = (m) => { const t = $('#toast'); t.textContent = m; t.className = 'show'; clearTimeout(toast.t); toast.t = setTimeout(() => t.className = '', 3200); };
@@ -6,9 +13,9 @@ const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e)
 const refresh = async () => { S = await api('store:get'); };
 
 const card = (m) => `<div class="card" tabindex="0" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"><span class="cbadge">${esc((m.type || '').toLowerCase() === 'series' ? 'SERIES' : 'MOVIE')}</span></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
-const favList = () => { try { return JSON.parse(localStorage.getItem('lumen:fav')) || []; } catch { return []; } };
+const favList = () => { try { return JSON.parse(localStorage.getItem('hikari:fav')) || []; } catch { return []; } };
 const isFav = (m) => favList().some(x => String(x.id) === String(m.id));
-const toggleFav = (m) => { let f = favList(); f = isFav(m) ? f.filter(x => String(x.id) !== String(m.id)) : [{ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }, ...f]; localStorage.setItem('lumen:fav', JSON.stringify(f)); };
+const toggleFav = (m) => { let f = favList(); f = isFav(m) ? f.filter(x => String(x.id) !== String(m.id)) : [{ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }, ...f]; localStorage.setItem('hikari:fav', JSON.stringify(f)); };
 const bindCards = (root) => root.querySelectorAll('.card').forEach(c => { c.onclick = () => openDetail(JSON.parse(c.dataset.m)); c.onkeydown = (e) => { if (e.key === 'Enter') openDetail(JSON.parse(c.dataset.m)); }; });
 
 // ---------- providers / feed ----------
@@ -58,6 +65,8 @@ function installedProviders() {
   return out;
 }
 const selProv = () => (S.settings && S.settings.selProv) || 'all';
+// Search has its OWN provider scope — picking one here never changes Home.
+const searchProv = () => (S.settings && S.settings.searchProv) || 'all';
 const multiOn = () => !!(S.settings && S.settings.multiFeed);
 function tickedCs() { try { if (typeof csActive === 'function') { const a = csActive(); if (a && a.length) return a; } } catch {} return (S.csProviders || []).map(p => p.name); }
 function tickedHk() { try { if (typeof hkActive === 'function') { const a = hkActive(); if (a && a.length) return a; } } catch {} return (S.hkProviders || []).map(p => p.id); }
@@ -230,18 +239,36 @@ async function viewHome() {
     if (tab !== 'home' || heroCands[hi] !== item || !document.body.contains(el)) return;
     const bg = (full && (full.meta.backdrop || (full.slides || [])[0])) || item.background || item.poster || '';
     el.querySelector('.hbg').style.backgroundImage = bg ? `url('${bg}')` : 'none';
-    const meta = full ? [full.meta.rating ? '★ ' + Number(full.meta.rating).toFixed(1) : '', full.meta.year || item.year || '', full.meta.runtime ? fmtMin(full.meta.runtime) : '', ...((full.meta.genres || []).slice(0, 3))].filter(Boolean).join(' · ') : [item.year || item.releaseInfo || ''].filter(Boolean).join(' · ');
-    el.querySelector('.hbody').innerHTML = `<div class="hpills"><span class="hp feat">FEATURED</span><span class="hp type">${esc((item.type || '').toUpperCase() || 'TITLE')}</span></div><h1>${esc(item.name)}</h1>${meta ? `<div class="hmeta">${esc(meta)}</div>` : ''}<p class="hdesc">${esc((full && full.meta.overview) || item.description || '')}</p><div class="hbtns"><button class="hplay" id="hplay">▶ Play</button><button class="hmore" id="hmore">ⓘ More info</button><button class="hadd" id="hadd">${isFav(item) ? '✓' : '+'}</button></div>`;
+    const kind = (item.type || '').toLowerCase() === 'movie' ? 'Movie' : 'TV Show';
+    const genres = (full && full.meta.genres) || [];
+    const rate = full && full.meta.rating ? Number(full.meta.rating).toFixed(1) : '';
+    const rateSrc = full && full.src === 'cinemeta' ? 'IMDb' : 'TMDB';
+    const facts = (full && full.facts) || {};
+    const metaLine = [full && (full.meta.year || item.year), facts.status, facts.release && facts.release !== (full && full.meta.year) ? facts.release : '', (facts.countries || []).slice(0, 2).join(', ')].filter(Boolean).join(' · ');
+    const stars = ((full && full.cast) || []).slice(0, 3).map(c => c.name).filter(Boolean).join(', ');
+    const fav = isFav(item);
+    el.querySelector('.hbody').innerHTML = `<div class="hpills"><span class="hp type">${esc(kind)}</span></div><h1>${esc(item.name)}</h1>`
+      + `<div class="hgenres">${esc([kind, ...genres.slice(0, 3)].join(' · '))}</div>`
+      + (rate ? `<div class="hrates"><span class="rt ${rateSrc === 'IMDb' ? 'imdb' : 'tmdb'}">${rateSrc} ${rate}</span></div>` : '')
+      + `<p class="hdesc">${esc((full && full.meta.overview) || item.description || '')}</p>`
+      + (metaLine ? `<div class="hmeta2">${esc(metaLine)}</div>` : '')
+      + `<div class="hbtns"><button class="hplay" id="hplay">Discover</button><button class="hmore" id="hmore">${fav ? '✓' : '+'}</button><button class="hadd" id="hadd">›</button></div>`
+      + (stars ? `<div class="hstar">Starring ${esc(stars)}</div>` : '');
     $('#hplay').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
-    $('#hmore').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
-    $('#hadd').onclick = () => { toggleFav(item); const b = $('#hadd'); if (b) b.textContent = isFav(item) ? '✓' : '+'; toast(isFav(item) ? 'Added to My list' : 'Removed from My list'); };
+    $('#hmore').onclick = () => { toggleFav(item); const b = $('#hmore'); if (b) b.textContent = isFav(item) ? '✓' : '+'; toast(isFav(item) ? 'Added to My list' : 'Removed from My list'); };
+    $('#hadd').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
     paintDots();
   };
   const buildHero = () => {
     if (!heroCands.length || $('#hfeat') || tab !== 'home') return;
+    const vv = $('#view'), anchor = $('#rows');
+    if (!vv || !document.body.contains(vv)) return;
     const shell = document.createElement('div');
-    shell.innerHTML = `<div class="hfeat" id="hfeat"><div class="hbg"></div><div class="hshade"></div><div class="hfflag"><span class="fdot"></span>DISCOVER</div><div class="hbody"></div><div class="hdots" id="hdots"></div><div class="hnav"><button id="hprev">‹</button><button id="hnext">›</button></div></div>`;
-    $('#view').insertBefore(shell.firstChild, $('#rows'));
+    shell.innerHTML = `<div class="hfeat" id="hfeat"><div class="hbg"></div><div class="hshade"></div><div class="hbody"></div><div class="hdots" id="hdots"></div><div class="hnav"><button id="hprev">‹</button><button id="hnext">›</button></div></div>`;
+    try {
+      if (anchor && anchor.parentNode === vv) vv.insertBefore(shell.firstChild, anchor);
+      else vv.appendChild(shell.firstChild);
+    } catch { return; }
     $('#hprev').onclick = () => { heroStop(); paintHero(hi - 1); heroStart(); };
     $('#hnext').onclick = () => { heroStop(); paintHero(hi + 1); heroStart(); };
     heroStart();
@@ -487,11 +514,11 @@ async function openProvDialog() {
     return 'installed';
   };
   const render = () => {
-    const sel = selProv(), multi = multiOn();
+    const sel = forSearch ? searchProv() : selProv(), multi = !forSearch && multiOn();
     const list = provs.filter(match).filter(p => !provQ || (p.name || '').toLowerCase().includes(provQ));
     $('.sheet').innerHTML = `<h1 style="font-size:22px">${multi ? 'Manage Home Screen Feed' : (forSearch ? 'Search in provider' : 'Select Provider')}</h1>
     <p class="mute">${multi ? 'Mix, reorder, and customize multiple providers.' : (forSearch ? 'Searches below run only inside the selected extension. Pick All for everything.' : 'Choose a provider to display on your Home Screen.')}</p>
-    <div class="flex" style="margin:12px 0"><span class="sp mute">Enable Multi-Provider Feed</span><label class="switch"><input type="checkbox" id="multit" ${multi ? 'checked' : ''}><span class="tr"></span></label></div>
+    ${forSearch ? '' : `<div class="flex" style="margin:12px 0"><span class="sp mute">Enable Multi-Provider Feed</span><label class="switch"><input type="checkbox" id="multit" ${multi ? 'checked' : ''}><span class="tr"></span></label></div>`}
     <div class="ptabs">${types.map(([k, l]) => `<button data-t="${k}" class="${typeF === k ? 'on' : ''}">${l}</button>`).join('')}<span class="sp"></span><input class="in" id="provq" placeholder="Search extensions…" value="${esc(provQ)}" style="max-width:210px"></div>
     ${multi ? `<div class="flex"><div class="sp"><b>Active Providers Feed</b></div><div><b>Available Plugins</b></div></div><div id="feedcols"></div>`
     : `<div class="provgrid"><button class="provcard ${sel === 'all' ? 'sel' : ''}" data-sel="all"><span class="av">✦</span><span class="sp"><b>All</b><br><small>Everything installed</small></span></button>
@@ -500,7 +527,7 @@ async function openProvDialog() {
     $('.ptabs').querySelectorAll('button').forEach(b => b.onclick = () => { typeF = typeF === b.dataset.t ? '' : b.dataset.t; render(); });
     const pq = $('#provq'); if (pq) pq.oninput = () => { provQ = pq.value.trim().toLowerCase(); document.querySelectorAll('.provgrid .provcard').forEach(c => { const b = c.querySelector('b'); c.style.display = !provQ || (b && b.textContent.toLowerCase().includes(provQ)) ? '' : 'none'; }); };
     const mt = $('#multit'); if (mt) mt.onchange = guard(async () => { await api('settings:set', { multiFeed: mt.checked }); await refresh(); render(); });
-    $('.sheet').querySelectorAll('[data-sel]').forEach(b => b.onclick = guard(async () => { await api('settings:set', { selProv: b.dataset.sel }); await refresh(); modal.hidden = true; (views[tab === 'search' ? 'search' : 'home'] || views.home)(); }));
+    $('.sheet').querySelectorAll('[data-sel]').forEach(b => b.onclick = guard(async () => { await api('settings:set', forSearch ? { searchProv: b.dataset.sel } : { selProv: b.dataset.sel }); await refresh(); modal.hidden = true; (views[tab === 'search' ? 'search' : 'home'] || views.home)(); }));
     $('#provsave').onclick = async () => { modal.hidden = true; await refresh(); (views[tab === 'search' ? 'search' : 'home'] || views.home)(); };
     if (multi) renderFeed();
   };
@@ -520,41 +547,64 @@ async function openProvDialog() {
 }
 function viewSearch() {
   const provs = installedProviders();
-  const sel = selProv();
+  const sel = searchProv();
   const selName = sel === 'all' ? 'All' : ((provs.find(p => PKEY(p.kind, p.id) === sel) || {}).name || 'All');
   $('#view').innerHTML = `<div class="homebar"><h1>Search</h1><button class="provpill" id="provpill2"><span class="dot"></span>${esc(selName)} ▾</button></div><input class="in" id="q" placeholder="Search movies, series, anime across all sources…" autofocus><div id="res"></div>`;
   $('#provpill2').onclick = openProvDialog;
   let tmr; $('#q').oninput = (e) => { clearTimeout(tmr); tmr = setTimeout(() => runSearch(e.target.value.trim()), 350); };
 }
 const runSearch = guard(async (q) => {
-  const res = $('#res'); if (!q) return res.innerHTML = ''; res.innerHTML = '<div class="empty">Searching…</div>'; let html = '';
-  const sel = selProv();
-  const jobs = [];
+  const res = $('#res'); if (!q) return res.innerHTML = ''; res.innerHTML = '<div class="empty">Searching…</div>';
+  const tok = window.__searchTok = (window.__searchTok || 0) + 1;
+  const sel = searchProv();
+  // Every provider becomes a paginated section: page 1 loads at once,
+  // scrolling to a section's loader fetches its next page, forever.
+  const sections = [];
+  const mk = (title, load) => sections.push({ title, load, page: 0, done: false, seen: new Set() });
+  const norm = (items, base) => (items || []).map(m => ({ ...m, type: m.type || (m.media_type === 'tv' ? 'series' : 'movie'), base: m.base || base }));
   if (!sel || sel === 'all') {
     for (const a of S.addons) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search')))
-      jobs.push(api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q)).then(j => ({ title: `${a.manifest.name} · ${c.type}`, items: (j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })) })));
-    for (const n of tickedCs()) jobs.push(api('cs:search', n, q).then(items => ({ title: `${n}`, items })));
-    for (const n of tickedHk()) jobs.push(api('hk:search', n, q).then(items => ({ title: `${n}`, items })));
-    for (const s of S.scrapers) jobs.push(api('hikari:search', s.name, q).then(items => ({ title: `${s.name}`, items })));
+      mk(`${a.manifest.name} · ${c.type}`, (page) => api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q) + (page > 1 ? '&skip=' + ((page - 1) * 50) : '')).then(j => norm((j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })))));
+    for (const n of tickedCs()) mk(`${n}`, (page) => api('cs:search', n, q, page).then(items => norm(items)));
+    for (const n of tickedHk()) mk(`${n}`, (page) => api('hk:search', n, q, page).then(items => norm(items)));
+    for (const s of S.scrapers) mk(`${s.name}`, (page) => (page > 1 ? Promise.resolve([]) : api('hikari:search', s.name, q).then(items => norm(items))));
   } else {
     const { kind, id } = PSPLIT(sel);
     if (kind === 'st') {
       const a = (S.addons || []).find(x => x.base === id);
       if (a) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search')))
-        jobs.push(api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q)).then(j => ({ title: `${a.manifest.name} · ${c.type}`, items: (j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })) })));
+        mk(`${a.manifest.name} · ${c.type}`, (page) => api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q) + (page > 1 ? '&skip=' + ((page - 1) * 50) : '')).then(j => norm((j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })))));
     }
-    else if (kind === 'cs') jobs.push(api('cs:search', id, q).then(items => ({ title: `${id}`, items })));
-    else if (kind === 'hk') jobs.push(api('hk:search', id, q).then(items => ({ title: `${id}`, items })));
+    else if (kind === 'cs') mk(`${id}`, (page) => api('cs:search', id, q, page).then(items => norm(items)));
+    else if (kind === 'hk') mk(`${id}`, (page) => api('hk:search', id, q, page).then(items => norm(items)));
     else if (kind === 'nv') {
       try {
         const r = await api('meta:search', q);
-        html = `<h2>TMDB results · plays through installed scrapers</h2><div class="grid">${r.map(card).join('')}</div>`;
-      } catch (e) { html = `<div class="empty">${esc((e && e.message) || e)}</div>`; }
-      res.innerHTML = html || '<div class="empty">No results.</div>'; bindCards(res); return;
+        res.innerHTML = r.length ? `<h2>TMDB results · plays through installed scrapers</h2><div class="grid">${r.map(card).join('')}</div>` : '<div class="empty">No results.</div>'; bindCards(res); return;
+      } catch (e) { res.innerHTML = `<div class="empty">${esc((e && e.message) || e)}</div>`; return; }
     }
   }
-  for (const p of await Promise.allSettled(jobs)) if (p.status === 'fulfilled' && p.value.items.length) html += `<h2>${esc(p.value.title)}</h2><div class="grid">${p.value.items.map(card).join('')}</div>`;
-  res.innerHTML = html || '<div class="empty">No results.</div>'; bindCards(res);
+  if (!sections.length) return res.innerHTML = '<div class="empty">No results.</div>';
+  res.innerHTML = sections.map((s, i) => `<h2>${esc(s.title)}</h2><div class="grid" id="srg${i}"></div><div class="srfoot" id="srf${i}"><button class="btn sm ghost srmore" data-sr="${i}">Load more ${esc(s.title)}</button></div>`).join('');
+  bindCards(res);
+  const loadMore = async (i) => {
+    const s = sections[i]; if (!s || s.done || tok !== window.__searchTok || tab !== 'search' || !document.body.contains(res)) return;
+    const foot = $('#srf' + i); if (foot) foot.innerHTML = '<div class="empty">Loading…</div>';
+    s.page++;
+    let items = [];
+    try { items = (await s.load(s.page)) || []; } catch { items = []; }
+    const fresh = items.filter(m => { const k = (m.tmdb ? 't' + m.tmdb : (m.src || '') + '|' + m.id); if (s.seen.has(k)) return false; s.seen.add(k); return true; });
+    const grid = $('#srg' + i);
+    if (!grid || !document.body.contains(grid)) return;
+    if (fresh.length) { grid.insertAdjacentHTML('beforeend', fresh.map(card).join('')); bindCards(grid); }
+    if (!items.length || !fresh.length) { s.done = true; if (foot) foot.innerHTML = `<div class="empty">${s.page <= 1 && !fresh.length ? 'No results here.' : 'End of results.'}</div>`; return; }
+    if (foot) foot.innerHTML = `<button class="btn sm ghost srmore" data-sr="${i}">Load more ${esc(s.title)}</button>`;
+    const nb = foot && foot.querySelector('.srmore');
+    if (nb) { nb.onclick = () => loadMore(i); try { io.observe(nb); } catch {} }
+  };
+  const io = new IntersectionObserver((es) => es.forEach(e => { if (e.isIntersecting) { try { io.unobserve(e.target); } catch {} e.target.click(); } }), { root: $('#view') });
+  res.querySelectorAll('.srmore').forEach(b => { b.onclick = () => loadMore(+b.dataset.sr); try { io.observe(b); } catch {} });
+  await Promise.all(sections.map((_, i) => loadMore(i)));
 });
 
 // ---------- detail (FULL page, scrollable) & servers (FULL page, backdrop + chips) ----------
@@ -671,7 +721,7 @@ async function openDetail(m) {
       film: IC('<circle cx="12" cy="12" r="10"/><path d="M10 8l6 4-6 4z" fill="currentColor"/>'), markOff: IC('<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/><path d="M12 7v6M9 10h6"/>'), markOn: IC('<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>') };
     const LSg = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
     const favObj = { id: m.id, type: m.type, name: meta.name || m.name, poster: meta.poster || m.poster, base: m.base, src: m.src, tmdb: m.tmdb };
-    const isFav = () => LSg('lumen:fav', []).some(x => x.id === m.id);
+    const isFav = () => LSg('hikari:fav', []).some(x => x.id === m.id);
     const fmtDate = (d) => { try { return new Date(d).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); } catch { return ''; } };
     const badge = (cls, label, val) => `<span class="dx-badge ${cls}"><i>${label}</i>${esc(val)}</span>`;
     const metaBits = [meta.year || meta.releaseInfo, meta.runtime || (facts && facts.runtime ? fmtMin(facts.runtime) : ''), meta.type === 'movie' ? 'Movie' : 'Series'].filter(Boolean);
@@ -703,7 +753,7 @@ async function openDetail(m) {
     $('#dback').onclick = () => go(viewBack && viewBack !== 'detail' ? viewBack : 'home');
     const favBtn = $('#fav'), paintFav = () => { favBtn.innerHTML = isFav() ? ICON.markOn : ICON.markOff; favBtn.classList.toggle('on', isFav()); };
     paintFav();
-    favBtn.onclick = () => { let f = LSg('lumen:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [favObj, ...f]; localStorage.setItem('lumen:fav', JSON.stringify(f)); paintFav(); toast(isFav() ? 'Added to My list' : 'Removed from My list'); };
+    favBtn.onclick = () => { let f = LSg('hikari:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [favObj, ...f]; localStorage.setItem('hikari:fav', JSON.stringify(f)); paintFav(); toast(isFav() ? 'Added to My list' : 'Removed from My list'); };
     if (trailer) $('#trailer').onclick = () => api('open:external', trailer.url);
     const dm = $('#dmore'); if (dm) dm.onclick = () => { const d = $('#ddesc'); const open = d.classList.toggle('clamp'); dm.textContent = open ? 'Read more' : 'Show less'; };
     page.querySelectorAll('[data-v]').forEach(b => b.onclick = () => api('open:external', videos[+b.dataset.v].url));
@@ -777,20 +827,21 @@ async function openDetail(m) {
 // Universal: the title that was opened is re-searched in every other installed
 // extension (same title → best match → same episode number), so Play on one
 // extension shows servers from ALL installed extensions.
-async function collectServers(meta, id, onOne, ep) {
+async function collectServers(meta, id, onOne, ep, gen) {
   const type = meta.type === 'movie' ? 'movie' : 'series';
   const isCS = !!(meta.src && meta.src.startsWith('cs:')), isHK = !!(meta.src && meta.src.startsWith('hk:'));
   const prov = isCS ? meta.src.slice(3) : isHK ? meta.src.slice(3) : null;
   const out = [], seenU = new Set();
   const key = (r) => r.url || r.externalUrl || ('tor:' + (r.infoHash || '') + ':' + (r.fileIdx || 0));
   const tag = (engine) => (rows) => {
+    if (gen != null && gen !== window.__playGen) return; // stale race — drop
     const list = ((rows || []).filter(Boolean) || []).map(r => ({ ...r, engine: r.engine || engine })).filter(r => !r.error && key(r) && !seenU.has(key(r)));
     list.forEach(r => seenU.add(key(r)));
     out.push(...list);
     try { onOne && onOne([...out]); } catch {}
   };
   const jobs = [];
-  const add = (engine, p) => jobs.push(p.then(tag(engine)).catch(() => {}));
+  const add = (engine, p) => jobs.push(Promise.race([p, new Promise(r => setTimeout(() => r([]), 45000))]).then(tag(engine)).catch(() => {}));
   const q = meta.name || '';
   const seOf = (t, raw) => { const m = String(t || '').match(/S(\d+)\s*E(\d+)/i) || String(raw || '').match(/:(\d+):[^:]*$/); return m ? [(m[1] !== undefined && m[2] !== undefined) ? +m[1] : 1, m[2] !== undefined ? +m[2] : +m[1]] : [1, null]; };
   const [curSn, curEn] = seOf(ep && ep.title, (ep && ep.id) || id);
@@ -860,7 +911,7 @@ async function collectServers(meta, id, onOne, ep) {
       return api('nuvio:streams', type, type === 'movie' ? `tmdb:${tid}` : `tmdb:${tid}:${curSn || 1}:${curEn || 1}`);
     })().catch(() => []));
   }
-  await Promise.all(jobs);
+  await Promise.race([Promise.all(jobs), new Promise(r => setTimeout(r, 60000))]);
   return out;
 }
 
@@ -991,34 +1042,61 @@ const assToVtt = (txt) => {
   }
   return out.join('\n') || 'WEBVTT\n';
 };
-async function setupSubs(s) {
+// Fetch one subtitle file (vtt/srt/ass) with stream headers, converted to a blob URL.
+async function loadOneSub(url, headers) {
+  const txt = await (await fetch(url, { headers: headers || {}, signal: AbortSignal.timeout(8000) })).text();
+  const vtt = /\.(ass|ssa)(\?|$)/i.test(url) ? assToVtt(txt) : (/^WEBVTT/.test(txt) ? txt : srtToVtt(txt));
+  return URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+}
+// Subtitles from EVERY server for this episode, not just the playing one.
+// The playing server + top-5 quality servers load eagerly; the rest lazy-load on pick.
+async function setupSubs(playing, allServers) {
   const sel = $('#psub'); sel.innerHTML = '<option value="-1">Subtitles off</option>';
   vid.querySelectorAll('track').forEach(t => t.remove());
-  const subs = s.subtitles || [];
-  // Server subtitle files often require the stream headers (Referer/UA) —
-  // send them, otherwise the fetch 403s and no tracks appear.
-  const headers = { ...(s.headers || {}) };
-  for (let i = 0; i < subs.length; i++) {
-    const t = subs[i]; let url = t.url; if (!url) continue;
-    // <track> only renders WebVTT — convert server subtitle formats on the fly.
-    const hdrs = { ...headers, ...(t.headers || {}) };
-    if (/\.(ass|ssa)(\?|$)/i.test(url)) {
-      try { const txt = await (await fetch(url, { headers: hdrs })).text();
-        url = URL.createObjectURL(new Blob([assToVtt(txt)], { type: 'text/vtt' }));
-      } catch {}
-    } else {
-      try { const txt = await (await fetch(url, { headers: hdrs })).text();
-        const vtt = /^WEBVTT/.test(txt) ? txt : srtToVtt(txt);
-        url = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
-      } catch {}
+  window.__pendingSubs = [];
+  const seen = new Set(), entries = [];
+  const pushFrom = (srv, eager) => {
+    const from = srv ? srcOf(srv) : '';
+    const base = (srv && (srv.headers || (srv.behaviorHints && srv.behaviorHints.proxyHeaders && srv.behaviorHints.proxyHeaders.request))) || {};
+    for (const t of ((srv && srv.subtitles) || [])) {
+      if (!t || !t.url || seen.has(t.url)) continue; seen.add(t.url);
+      entries.push({ url: t.url, label: t.lang || t.language || 'Subtitle', from, headers: { ...base, ...(t.headers || {}) }, eager: !!eager });
     }
-    const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = t.lang || t.language || 'Sub ' + (i + 1);
-    try { tr.srclang = String(tr.label).slice(0, 2).toLowerCase(); } catch {}
-    tr.src = url; tr.default = false; vid.appendChild(tr); sel.add(new Option(tr.label, i));
+  };
+  if (playing) pushFrom(playing, true);
+  const rest = ((allServers || []).filter(s => s !== playing)).sort((a, b) => qRank(qOf(b)) - qRank(qOf(a)));
+  rest.slice(0, 5).forEach(s => pushFrom(s, true));
+  rest.slice(5).forEach(s => pushFrom(s, false));
+  for (const e of entries) {
+    if (!e.eager) { window.__pendingSubs.push(e); continue; }
+    try { e.blob = await loadOneSub(e.url, e.headers); } catch {}
+    if (!e.blob) window.__pendingSubs.push(e);
+  }
+  let n = 0;
+  for (const e of entries) {
+    if (!e.blob) continue;
+    const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = e.label + (e.from ? ' · ' + e.from : '');
+    try { tr.srclang = String(e.label).slice(0, 2).toLowerCase(); } catch {}
+    tr.src = e.blob; tr.default = false; vid.appendChild(tr); sel.add(new Option(tr.label, n++));
   }
   const tracks = [...vid.textTracks];
   if (tracks.length && !tracks.some(t => t.mode === 'showing')) { tracks[0].mode = 'showing'; sel.value = '0'; }
   try { refreshSubSelect(); } catch {}
+}
+// Load a lazy (pending) subtitle on pick, then show it.
+async function loadPendingSub(i) {
+  const p = (window.__pendingSubs || [])[i]; if (!p || p.done) return;
+  toast('Loading subtitles…');
+  try {
+    const blob = await loadOneSub(p.url, p.headers);
+    const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = p.label + (p.from ? ' · ' + p.from : '');
+    try { tr.srclang = String(p.label).slice(0, 2).toLowerCase(); } catch {}
+    tr.src = blob; tr.default = false; vid.appendChild(tr); p.done = true;
+    const idx = [...vid.textTracks].length - 1;
+    [...vid.textTracks].forEach((t, k) => t.mode = k === idx ? 'showing' : 'disabled');
+    try { refreshSubSelect(); const sel = $('#psub'); if (sel) sel.value = String(idx); } catch {}
+    try { syncSubBtn(); } catch {}
+  } catch (e) { toast('Subtitle failed: ' + e.message); }
 }
 // Rebuild the subtitle picker from the tracks actually on the video (server
 // tracks, external file, and HLS-manifest tracks all arrive as textTracks).
@@ -1027,7 +1105,8 @@ function refreshSubSelect() {
   const tracks = [...vid.textTracks], cur = tracks.findIndex(t => t.mode === 'showing');
   sel.innerHTML = '<option value="-1">Subtitles off</option>';
   tracks.forEach((t, i) => { try { sel.add(new Option(t.label || t.language || ('Subtitle ' + (i + 1)), i)); } catch {} });
-  try { sel.value = String(cur); } catch {}
+  (window.__pendingSubs || []).forEach((p, i) => { if (!p.done) { try { sel.add(new Option('○ ' + p.label + (p.from ? ' · ' + p.from : ''), 'p:' + i)); } catch {} } });
+  try { sel.value = cur >= 0 && tracks[cur] ? String(cur) : (tracks.length ? sel.value : '-1'); } catch {}
   try { syncSubBtn(); } catch {}
 }
 // HLS rendition picker: filled from the playing manifest's levels, Auto by
@@ -1052,8 +1131,34 @@ function setupQualMenu() {
   fill();
 }
 // Try ONE server; resolves when video actually plays, rejects on error/timeout so the caller can try the next.
-function tryPlayOnce(s, title, bg) {
+// ---------- race-to-play engine ----------
+window.__playGen = window.__playGen || 0; // any new play / episode / close invalidates pending work
+const srvKey = (r) => r.url || r.externalUrl || ('tor:' + (r.infoHash || '') + ':' + (r.fileIdx || 0));
+const STALL_S = 25; // seconds of frozen playback before a stream is declared dead
+let lastProg = Date.now();
+const stallTouch = () => { lastProg = Date.now(); };
+// Merge fresh servers into the live context without disturbing the playing index.
+const mergeServers = (ctx, fresh) => {
+  if (!ctx || !fresh) return;
+  const seen = new Set(ctx.servers.map(srvKey));
+  for (const s of fresh) if (!seen.has(srvKey(s))) { seen.add(srvKey(s)); ctx.servers.push(s); ctx.tried.push(false); }
+  if (ctx.playing) { const i = ctx.servers.indexOf(ctx.playing); if (i >= 0) ctx.sidx = i; }
+};
+setInterval(() => { // stall watchdog: playing but frozen -> skip to the next untried server
+  try {
+    if ($('#player').hidden || vid.paused || vid.ended || !vid.duration || !isFinite(vid.duration)) return;
+    if (Date.now() - lastProg < STALL_S * 1000) return;
+    const c = window.__playerCtx; if (!c || c.gen !== window.__playGen || !c.servers.length) return;
+    lastProg = Date.now();
+    const nxt = c.servers.findIndex((s, i) => !c.tried[i]);
+    if (nxt < 0) return;
+    toast('Server stalled — trying next…');
+    playFromList(c.servers, nxt, c.title, c.meta, c.eps, c.epIdx, c.gen, vid.currentTime).catch(() => {});
+  } catch {}
+}, 5000);
+function tryPlayOnce(s, title, bg, gen, startPos) {
   return new Promise(async (resolve, reject) => {
+    if (gen !== window.__playGen) return reject(new Error('superseded'));
     try {
       if (s.externalUrl) { api('open:external', s.externalUrl); return resolve('external'); }
       let item = s;
@@ -1064,12 +1169,14 @@ function tryPlayOnce(s, title, bg) {
           item = { ...item, url: r.url };
         } catch (e) { return reject(e); }
       }
+      if (gen !== window.__playGen) return reject(new Error('superseded'));
       if (!item.url) return reject(new Error(item.infoHash ? 'Torrent has no playable file' : 'Stream has no playable URL'));
       const hdr = item.headers || (item.behaviorHints && item.behaviorHints.proxyHeaders && item.behaviorHints.proxyHeaders.request);
       if (hdr) await api('player:headers', item.url, hdr).catch(() => {});
-      const my = ++playToken;
-      const fail = (e) => { if (my !== playToken) return; try { cleanup(); } catch {} reject(e || new Error('unplayable')); };
-      const ok = () => { if (my !== playToken) return; cleanup(); resolve(true); };
+      if (gen !== window.__playGen) return reject(new Error('superseded'));
+      const my = gen;
+      const fail = (e) => { if (my !== window.__playGen) return; try { cleanup(); } catch {} reject(e || new Error('unplayable')); };
+      const ok = () => { if (my !== window.__playGen) return; cleanup(); resolve(true); };
       const to = setTimeout(() => fail(new Error('Timed out — trying next server')), 15000);
       const onErr = () => fail(new Error('Playback error — trying next server'));
       const onHlsErr = (_, d) => { if (d && d.fatal) fail(new Error('Playback error: ' + d.details)); };
@@ -1078,44 +1185,57 @@ function tryPlayOnce(s, title, bg) {
       $('#player').hidden = false; $('#ptitle').textContent = title || '';
       api('player:state', true).catch(() => {});
       ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
-      await setupSubs(item);
+      await setupSubs(item, (window.__playerCtx && window.__playerCtx.gen === gen && window.__playerCtx.servers) || [item]);
+      if (gen !== window.__playGen) return reject(new Error('superseded'));
       vid.addEventListener('playing', ok, { once: true });
       vid.addEventListener('error', onErr, { once: true });
       if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {} hls.loadSource(item.url); hls.attachMedia(vid); }
       else { try { vid.src = item.url; } catch (e) { return fail(e); } }
       setupQualMenu();
       try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
+      if (startPos > 5) { try { vid.currentTime = startPos; } catch {} }
     } catch (e) { reject(e); }
   });
 }
-// Play from a server list with automatic fast fallback to the next working server.
-async function playFromList(list, idx, title, meta, eps, epIdx) {
+// Play from a server list: preferred index first, then fast fallback.
+// genOpt == null starts a new generation (direct user pick); stall/skip passes the current one through.
+async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos) {
   if (!list || !list.length) return toast('No streams found.');
+  const gen = (genOpt == null) ? ++window.__playGen : genOpt;
   const bg = (meta && (meta.backdrop || meta.poster)) || '';
-  window.__playerCtx = { servers: [...list], sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0 };
+  const ctx = window.__playerCtx = { servers: [...list], tried: list.map(() => false), sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0, playing: null, collecting: !!(window.__playerCtx && window.__playerCtx.collecting), gen };
+  stallTouch();
   const order = [idx || 0, ...list.map((_, i) => i).filter(i => i !== (idx || 0))];
   let lastErr = null;
   for (let k = 0; k < order.length; k++) {
     const i = order[k], s = list[i];
-    if (k > 0) toast(`Server ${k + 1}/${order.length}…`);
+    if (gen !== window.__playGen) return;
+    ctx.tried[i] = true;
+    if (k > 0) { toast(`Server ${k + 1}/${order.length}…`); ploadShow(bg, title, `Server ${k + 1}/${order.length}…`); }
     try {
-      await tryPlayOnce(s, title, bg);
-      window.__playerCtx.sidx = i; window.__playerCtx.servers = [...list];
+      await tryPlayOnce(s, title, bg, gen, k === 0 ? (startPos || 0) : 0);
+      if (gen !== window.__playGen) return;
+      ctx.playing = s;
+      const pi = ctx.servers.indexOf(s); if (pi >= 0) ctx.sidx = pi;
       $('#ptitle').textContent = title || '';
       try { const sh = $('#pshow'); const show = meta && meta.name && meta.name !== title ? meta.name : ''; if (sh) { sh.textContent = show; sh.style.display = show ? '' : 'none'; } } catch {}
       const spb = $('#pspeedbtn'); if (spb) spb.textContent = (Math.round(vid.playbackRate * 100) / 100) + 'x';
       try { applyFit((S.settings && S.settings.videoFit) || 'Fit'); } catch {}
-      refreshPlayerDrawer();
+      refreshPlayerDrawer(); stallTouch();
       // Keep loading the rest in the background so switching is instant.
       if (meta && eps && eps.length) {
         const curEp = eps[epIdx || 0];
         const wantEp = epIdx || 0;
-        const keep = (live) => { try { const c2 = window.__playerCtx; if (c2 && c2.meta === meta && c2.epIdx === wantEp) { c2.servers = live; refreshPlayerDrawer(); } } catch {} };
-        collectServers(meta, curEp && curEp.id, keep).then(keep).catch(() => {});
+        const keep = (live) => { try { const c2 = window.__playerCtx; if (c2 && c2.gen === gen && c2.meta === meta && c2.epIdx === wantEp) { mergeServers(c2, live); refreshPlayerDrawer(); } } catch {} };
+        collectServers(meta, curEp && curEp.id, keep, curEp, gen).then(keep).catch(() => {});
       }
       return;
-    } catch (e) { lastErr = e; }
+    } catch (e) { if (e && e.message === 'superseded') return; lastErr = e; }
   }
+  if (gen !== window.__playGen) return;
+  // More sources may still be arriving (episode race) — don't declare defeat yet.
+  const cc = window.__playerCtx;
+  if (cc && cc.gen === gen && cc.collecting) { ploadShow(bg, title, 'Trying more sources…'); return; }
   ploadShow(bg, title, 'Every server failed for this episode. Try another episode.');
   toast((lastErr && lastErr.message) || 'Every server failed for this episode.');
 }
@@ -1207,19 +1327,37 @@ window.openPlayerEpisodes = () => {
   dr.querySelectorAll('[data-ep]').forEach(b => b.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); playEpisode(+b.dataset.ep); });
 };
 async function playEpisode(i) {
-  const c = window.__playerCtx; if (!c) return;
-  const ep = c.eps[i]; if (!ep) return;
-  const title = ep.title || c.meta.name;
-  ploadShow(c.meta.backdrop || c.meta.poster, title, 'Asking every source…');
+  const c0 = window.__playerCtx; if (!c0 || !c0.eps || !c0.eps[i]) return;
+  const gen = ++window.__playGen; // new episode invalidates everything pending
+  const ep = c0.eps[i];
+  const title = ep.title || c0.meta.name;
+  const ctx = window.__playerCtx = { servers: [], tried: [], sidx: 0, title, meta: c0.meta, eps: c0.eps, epIdx: i, playing: null, collecting: true, gen };
+  stallTouch();
+  ploadShow(c0.meta.backdrop || c0.meta.poster, title, 'Asking every source…');
+  try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {}
+  try { closePops(); } catch {}
+  let played = false;
+  const attempt = (servers) => {
+    if (played || gen !== window.__playGen) return;
+    const cc = window.__playerCtx; if (!cc || cc.gen !== gen) return;
+    mergeServers(cc, servers);
+    refreshPlayerDrawer();
+    if (cc.servers.length) { played = true; playFromList(cc.servers, 0, title, cc.meta, cc.eps, i, gen, 0).catch(() => {}); }
+  };
   try {
-    const live = await collectServers(c.meta, ep.id, null, ep);
-    if (!live.length) return toast('No streams found for this episode.');
-    return playFromList(live, 0, title, c.meta, c.eps, i);
-  } catch (e) { toast(e.message); }
+    const live = await collectServers(c0.meta, ep.id, (l) => attempt(l), ep, gen);
+    if (gen !== window.__playGen) return; // user moved on — drop the stale result
+    const cc = window.__playerCtx;
+    if (cc && cc.gen === gen) { mergeServers(cc, live); cc.collecting = false; }
+    if (!played) {
+      if (!cc.servers.length) { ploadHide(); return toast('No streams found for this episode.'); }
+      await playFromList(cc.servers, 0, title, cc.meta, cc.eps, i, gen, 0).catch(() => {});
+    }
+  } catch (e) { if (gen === window.__playGen) toast(e.message); }
 }
-vid.onplaying = ploadHide;
+vid.onplaying = () => { stallTouch(); ploadHide(); };
 vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
-let closePlayer = () => { playToken++; vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; } catch {} try { closePops(); } catch {} $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
+let closePlayer = () => { window.__playGen = (window.__playGen || 0) + 1; try { playToken++; } catch {} vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; } catch {} try { closePops(); } catch {} try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {} window.__playerCtx = null; $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
 const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
@@ -1227,7 +1365,7 @@ $('#psrvs').onclick = () => window.openPlayerServers(); $('#peps').onclick = () 
 $('#pm').onclick = () => vid.muted = !vid.muted; $('#vol').oninput = (e) => vid.volume = e.target.value;
 $('#pfs').onclick = () => document.fullscreenElement ? document.exitFullscreen() : $('#player').requestFullscreen();
 $('#pspeed').onchange = (e) => vid.playbackRate = +e.target.value;
-$('#psub').onchange = (e) => [...vid.textTracks].forEach((t, i) => t.mode = i === +e.target.value ? 'showing' : 'disabled');
+$('#psub').onchange = (e) => { const v = String(e.target.value); if (v.startsWith('p:')) return loadPendingSub(+v.slice(2)); [...vid.textTracks].forEach((t, i) => t.mode = i === +v ? 'showing' : 'disabled'); };
 $('#pqual').onchange = (e) => { try { if (hls) hls.currentLevel = +e.target.value; } catch {} };
 // ---- redesigned chrome: transport, popups, fit, speed, titles ----
 const SPEEDS = [0.5, 1, 1.25, 1.5, 2];
@@ -1251,8 +1389,11 @@ const syncSubBtn = () => {
   const b = $('#psubbtn'); if (b) b.textContent = cur >= 0 && tracks[cur] ? (tracks[cur].label || 'Subtitles') : 'Subtitles off';
   const pop = $('#psubpop');
   if (pop && !pop.hidden) {
-    pop.innerHTML = `<div class="pphead">SUBTITLES</div>` + [{ label: 'Subtitles off', i: -1 }].concat(tracks.map((t, i) => ({ label: t.label || t.language || ('Subtitle ' + (i + 1)), i }))).map(o => `<button class="${o.i === cur ? 'on' : ''}" data-sub="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('');
+    const pend = (window.__pendingSubs || []).map((p, i) => ({ p, i })).filter(({ p }) => !p.done);
+    pop.innerHTML = `<div class="pphead">SUBTITLES</div>` + [{ label: 'Subtitles off', i: -1 }].concat(tracks.map((t, i) => ({ label: t.label || t.language || ('Subtitle ' + (i + 1)), i }))).map(o => `<button class="${o.i === cur ? 'on' : ''}" data-sub="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('')
+      + pend.map(({ p, i }) => `<button data-pend="${i}">○ ${esc(p.label)}${p.from ? ' · ' + esc(p.from) : ''}</button>`).join('');
     pop.querySelectorAll('[data-sub]').forEach(x => x.onclick = () => { const v = +x.dataset.sub; [...vid.textTracks].forEach((t, i) => t.mode = i === v ? 'showing' : 'disabled'); try { $('#psub').value = String(v); } catch {} syncSubBtn(); });
+    pop.querySelectorAll('[data-pend]').forEach(x => x.onclick = () => loadPendingSub(+x.dataset.pend));
   }
 };
 $('#psubbtn').onclick = (e) => { e.stopPropagation(); const pop = $('#psubpop'); if (pop && pop.hidden) syncSubBtn(); togglePop('psubpop'); };
@@ -1277,7 +1418,7 @@ $('#pmore').onclick = (e) => {
 vid.addEventListener('loadedmetadata', refreshSubSelect);
 try { if (vid.textTracks && vid.textTracks.addEventListener) vid.textTracks.addEventListener('addtrack', () => setTimeout(refreshSubSelect, 300)); } catch {}
 $('#seek').oninput = (e) => vid.currentTime = vid.duration * e.target.value / 1000;
-vid.ontimeupdate = () => { $('#seek').value = vid.duration ? vid.currentTime / vid.duration * 1000 : 0; $('#ptime').textContent = `${fmt(vid.currentTime)} / ${fmt(vid.duration)}`; };
+vid.ontimeupdate = () => { stallTouch(); $('#seek').value = vid.duration ? vid.currentTime / vid.duration * 1000 : 0; $('#ptime').textContent = `${fmt(vid.currentTime)} / ${fmt(vid.duration)}`; };
 vid.onplay = vid.onpause = () => $('#pplay').textContent = vid.paused ? '⏵' : '⏸';
 // Clicking anywhere outside the Servers/Episodes box dismisses it — clicks land
 // on the player overlay, not the video element, so vid.onclick alone misses them.
@@ -1294,7 +1435,7 @@ document.addEventListener('keydown', (e) => {
   const map = { ' ': () => $('#pplay').click(), k: () => $('#pplay').click(), a: () => cycleFit(), arrowleft: () => seek(e.shiftKey ? -1 : -3), arrowright: () => seek(e.shiftKey ? 1 : 3), j: () => seek(-10), l: () => seek(10), arrowup: () => vid.volume = Math.min(1, vid.volume + .1), arrowdown: () => vid.volume = Math.max(0, vid.volume - .1), m: () => vid.muted = !vid.muted, f: () => $('#pfs').click(), escape: () => closePlayer() };
   if (map[k]) { e.preventDefault(); map[k](); }
 });
-if (window.lumen.onPlayerClose) window.lumen.onPlayerClose(() => { try { closePlayer(); } catch {} });
+if (window.hikari.onPlayerClose) window.hikari.onPlayerClose(() => { try { closePlayer(); } catch {} });
 
 // ---------- extensions (tabbed, repo folders, 2-col cards) ----------
 let extTab = 'hikari', extOpen = null;
@@ -1422,7 +1563,7 @@ async function viewSettings() {
     bindTgl('hwsw', async (on) => { await api('hwaccel:set', !on); S.settings.hwOff = !on; const r = $('#hwre'); if (r) r.hidden = false; toast('Restart to apply'); });
     const re = $('#hwre'); if (re) re.onclick = () => api('app:restart');
   } else if (setTab === 'subs') {
-    const o = (() => { try { return JSON.parse(localStorage.getItem('lumen:sub')) || {}; } catch { return {}; } })();
+    const o = (() => { try { return JSON.parse(localStorage.getItem('hikari:sub')) || {}; } catch { return {}; } })();
     const size = o.size || 100, color = o.color || '#ffffff', bg = o.bg == null ? 0.6 : o.bg;
     const hex = Math.round(bg * 255).toString(16).padStart(2, '0');
     body.innerHTML = card('Subtitles', 'Look of captions in the player.',
@@ -1432,7 +1573,7 @@ async function viewSettings() {
       + row2('Background opacity', 'Caption background darkness.', `<div class="flex"><input type="range" id="sb" min="0" max="1" step="0.05" value="${bg}"><b id="sbv">${Math.round(bg * 100)}%</b></div>`));
     const upd = () => {
       const n = { size: +$('#ss').value, color: $('#sc').value, bg: +$('#sb').value };
-      try { localStorage.setItem('lumen:sub', JSON.stringify(n)); } catch {}
+      try { localStorage.setItem('hikari:sub', JSON.stringify(n)); } catch {}
       try { applySub(); } catch {}
       const h = Math.round(n.bg * 255).toString(16).padStart(2, '0');
       const ln = $('#subprevline'); if (ln) { ln.style.fontSize = n.size + '%'; ln.style.color = n.color; ln.style.background = '#000000' + h; }
@@ -1468,14 +1609,14 @@ async function viewSettings() {
     await loadLog(); await loadDiag();
     $('#logr').onclick = () => loadLog();
     $('#logc').onclick = guard(async () => { await api('log:clear'); await loadLog(); toast('Log cleared'); });
-    $('#logs').onclick = () => { try { const blob = new Blob([$('#logview').textContent || ''], { type: 'text/plain' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'lumen-log.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Log saved'); } catch (e) { toast(e.message); } };
+    $('#logs').onclick = () => { try { const blob = new Blob([$('#logview').textContent || ''], { type: 'text/plain' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'hikari-log.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Log saved'); } catch (e) { toast(e.message); } };
     try { clearInterval(window.__logTimer); } catch {}
     window.__logTimer = setInterval(() => { if (setTab === 'diag' && tab === 'settings' && $('#logview') && !document.hidden) loadLog(); }, 4000);
   }
 }
 
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
-const go = guard(async (t) => { try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { clearInterval(window.__heroT); } catch {} window.__heroT = null; try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
+const go = guard(async (t) => { window.__homeGen = (window.__homeGen || 0) + 1; try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { clearInterval(window.__heroT); } catch {} window.__heroT = null; try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => go(b.dataset.tab));
 go('home');
 // Notify once per launch when a newer build exists (unless the user opted out).

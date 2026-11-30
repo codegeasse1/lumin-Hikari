@@ -1,6 +1,6 @@
 # Nuvio provider compatibility notes
 
-Lumen's Nuvio integration now targets the public Nuvio provider repository conventions documented by `yoruix/nuvio-providers`.
+Hikari's Nuvio integration now targets the public Nuvio provider repository conventions documented by `yoruix/nuvio-providers`.
 
 ## Supported repository and provider formats
 
@@ -18,9 +18,9 @@ Provider files are stored by a repository-and-provider hash, so identical provid
 
 ## Important limitations
 
-No desktop application can guarantee that every third-party scraper will always return playable links. Provider sites, domains, APIs, encryption, anti-bot checks, and stream URLs change independently. Some providers may require modules or native/browser APIs not in the compatibility allowlist; Lumen reports the unsupported module rather than silently pretending it worked. Some links may require external playback or a specific codec/player.
+No desktop application can guarantee that every third-party scraper will always return playable links. Provider sites, domains, APIs, encryption, anti-bot checks, and stream URLs change independently. Some providers may require modules or native/browser APIs not in the compatibility allowlist; Hikari reports the unsupported module rather than silently pretending it worked. Some links may require external playback or a specific codec/player.
 
-The public Nuvio documentation also warns that providers can behave differently across runtime environments. Lumen runs providers in Node.js/Electron, not Nuvio's React Native/Hermes runtime. This avoids Hermes' dynamic-code `async` limitation, but it does not reproduce every mobile-only API.
+The public Nuvio documentation also warns that providers can behave differently across runtime environments. Hikari runs providers in Node.js/Electron, not Nuvio's React Native/Hermes runtime. This avoids Hermes' dynamic-code `async` limitation, but it does not reproduce every mobile-only API.
 
 ## Validation performed for this source package
 
