@@ -3,7 +3,12 @@ const path = require('path'), fs = require('fs'), vm = require('vm');
 const cheerio = require('cheerio');
 
 const dataDir = () => app.getPath('userData');
-const storeFile = () => path.join(dataDir(), 'store.json');
+// Every profile owns its own store file: switching profile is a new user
+// (own repos, installed extensions, addons, settings, library).
+let activeProfile = 'default';
+const pidOk = (p) => String(p || 'default').replace(/[^a-z0-9-]/gi, '').slice(0, 40) || 'default';
+const storeFileFor = (pid) => path.join(dataDir(), pid === 'default' ? 'store.json' : `store-${pid}.json`);
+const storeFile = () => storeFileFor(activeProfile);
 const DEFAULT = { addons: [], scrapers: [], nuvio: [], cs3: [], settings: { tmdbKey: '', hkAuto: true, hwOff: false, updChannel: 'stable', autoUpdate: true } };
 let store = DEFAULT;
 const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(), 'utf8')); store = { ...DEFAULT, ...saved, settings: { ...DEFAULT.settings, ...(saved.settings || {}) } }; } catch { store = { ...DEFAULT, settings: { ...DEFAULT.settings } }; } for (const k of ['addons', 'scrapers', 'nuvio', 'cs3']) if (!Array.isArray(store[k])) store[k] = [];
@@ -438,7 +443,87 @@ const handlers = {
   'nuvio:add': nuvio.addRepo, 'nuvio:install': nuvio.install, 'nuvio:uninstall': nuvio.uninstall, 'nuvio:streams': nuvio.streams, 'nuvio:settings:get': nuvio.getSettings, 'nuvio:settings:set': nuvio.setSettings,
   'cs3:add': cs3.addRepo, 'cs3:install': cs3.install,
   'player:headers': (url, headers) => { try { streamHeaders.set(new URL(url).origin, headers || {}); } catch {} return true; },
-  // Fast liveness probe for the parallel server race: HEAD, else GET bytes 0-1.
+  // Profiles: swap the active store file. A missing file = brand-new user.
+  'profile:switch': async (pid) => { pid = pidOk(pid); try { save(); } catch {} activeProfile = pid; load(); if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} } save(); return store; },
+  'profile:delete': (pid) => { pid = pidOk(pid); if (pid === 'default') return true; if (pid === activeProfile) { try { save(); } catch {} activeProfile = 'default'; load(); } try { fs.unlinkSync(storeFileFor(pid)); } catch {} return true; },
+  // Internet subtitles (free keyless source: subf2m) + stream liveness probe.
+  'subs:search': async ({ q, season, ep, lang }) => {
+    const cheerio = require('cheerio');
+    const get = async (u) => { const r = await fetch(u, { headers: { 'User-Agent': UA } }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); };
+    const query = String(q || '').trim(); if (!query) return [];
+    const wantLang = String(lang || 'english').toLowerCase();
+    const seTag = season ? ('s' + String(season).padStart(2, '0') + 'e' + String(ep == null ? '' : ep).padStart(2, '0')) : '';
+    const html = await get('https://subf2m.co/subtitles/searchbytitle?query=' + encodeURIComponent(query));
+    let $ = cheerio.load(html);
+    const titles = [];
+    $('.search-result ul li .title a[href^="/subtitles/"]').each((_, a) => { const t = $(a).text().trim(), h = $(a).attr('href'); if (t && h && titles.length < 3 && !titles.some(x => x.href === h)) titles.push({ title: t, href: h }); });
+    if (!titles.length) return [];
+    const out = [];
+    for (const t of titles) {
+      try {
+        $ = cheerio.load(await get('https://subf2m.co' + t.href));
+        $('ul.sublist li.item').each((_, li) => {
+          const langName = $(li).find('.topright .language').first().text().trim().toLowerCase();
+          if (wantLang !== 'all' && langName && !langName.includes(wantLang) && !wantLang.includes(langName)) return;
+          const rel = $(li).find('.vertical-middle').text().replace(/\s+/g, ' ').trim().slice(0, 160);
+          const a = $(li).find('a.download[href]').first();
+          if (!a.length) return;
+          const url = 'https://subf2m.co' + a.attr('href');
+          if (season && ep != null && !new RegExp(`s0*${season}\\s*e0*${ep}\\b|^e0*${ep}\\b|ep(?:isode)?\\s*0*${ep}\\b`, 'i').test(rel) && !/complete|season|batch/i.test(rel)) return;
+          if (out.length < 40) out.push({ label: `${langName || 'sub'} · ${rel || t.title}`.slice(0, 140), lang: langName, release: rel, url });
+        });
+      } catch {}
+      if (out.length >= 40) break;
+    }
+    return out;
+  },
+  'subs:get': async (url) => {
+    const zlib = require('zlib');
+    const getBuf = async (u) => { const r = await fetch(u, { headers: { 'User-Agent': UA }, redirect: 'follow' }); if (!r.ok) throw new Error('HTTP ' + r.status); const ct = (r.headers.get('content-type') || '').toLowerCase(); return { ct, buf: Buffer.from(await r.arrayBuffer()) }; };
+    let { ct, buf } = await getBuf(url);
+    if (!/zip|octet|download/i.test(ct) && buf.slice(0, 2).toString() !== 'PK') {
+      // landing page — find the real zip link
+      const html = buf.toString('utf8');
+      const m = html.match(/href="([^"]+\.zip[^"]*)"/i) || html.match(/href="(\/subtitles\/[^"]*\/download)"/i);
+      if (!m) throw new Error('No subtitle file found');
+      const u2 = m[1].startsWith('http') ? m[1] : 'https://subf2m.co' + m[1];
+      ({ ct, buf } = await getBuf(u2));
+    }
+    const view = (o) => buf.readUInt32LE(o);
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i--) if (view(i) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw new Error('Not a subtitle archive');
+    const count = buf.readUInt16LE(eocd + 10); let p = view(eocd + 16); const files = [];
+    for (let k = 0; k < count; k++) {
+      if (view(p) !== 0x02014b50) break;
+      const flag = buf.readUInt16LE(p + 8), method = buf.readUInt16LE(p + 10), csize = view(p + 24);
+      const nlen = buf.readUInt16LE(p + 28), elen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
+      const name = buf.toString('utf8', p + 46, p + 46 + nlen);
+      if (!(flag & 1)) files.push({ name, method, csize, lho: view(p + 42) });
+      p += 46 + nlen + elen + clen;
+    }
+    const pick = files.find(f => /\.srt$/i.test(f.name)) || files.find(f => /\.(srt|ass|ssa|vtt|sub)$/i.test(f.name)) || files[0];
+    if (!pick) throw new Error('Archive has no subtitles');
+    const lp = pick.lho; if (view(lp) !== 0x04034b50) throw new Error('Bad archive data');
+    const dd = buf.slice(lp + 30 + buf.readUInt16LE(lp + 26) + buf.readUInt16LE(lp + 28), lp + 30 + buf.readUInt16LE(lp + 26) + buf.readUInt16LE(lp + 28) + pick.csize);
+    let text = (pick.method === 8 ? zlib.inflateRawSync(dd) : dd).toString('utf8').replace(/^\uFEFF/, '');
+    let vtt;
+    if (/\[Script Info\]|Dialogue:/.test(text.slice(0, 2000))) {
+      // light ASS → VTT: keep dialogue lines, strip override tags
+      const lines = ['WEBVTT', ''];
+      const t2s = (t) => { const m = String(t).trim().match(/(?:(\d+):)?(\d{1,2}):(\d{2})[.:](\d{2})/); if (!m) return null; return (+(m[1] || 0)) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4]) / 100; };
+      const f2 = (s) => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, ss = Math.floor(s) % 60, ms = Math.floor((s % 1) * 1000); return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(ms).padStart(3, '0')}`; };
+      for (const ln of text.split('\n')) {
+        if (!ln.startsWith('Dialogue:')) continue;
+        const parts = ln.split(','); if (parts.length < 10) continue;
+        const a = t2s(parts[1]), b = t2s(parts[2]); if (a == null || b == null) continue;
+        const tx = parts.slice(9).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/g, ' ').trim();
+        if (tx) lines.push(`${f2(a)} --> ${f2(b)}`, tx, '');
+      }
+      vtt = lines.join('\n');
+    } else vtt = 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d+:\d+:\d+),(\d+)/g, '$1.$2');
+    return { label: pick.name.replace(/\.[^.]+$/, '').slice(0, 80), vtt };
+  },
   'player:probe': async (url, headers) => {
     const t0 = Date.now();
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 9000);

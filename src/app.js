@@ -232,6 +232,11 @@ async function viewHome() {
     }
     homeAlive = null; // engines changed while away — full reload below
   }
+  // One load at a time: a second request queues behind the running one instead
+  // of wiping its DOM mid-flight (that wipe-and-discard loop was the freeze).
+  if (homeLoading) { homeQueued = true; window.__feedGen++; return; }
+  homeLoading = true;
+  setTimeout(() => { try { if (homeLoading) { homeLoading = false; if (homeQueued && tab === 'home') { homeQueued = false; views.home(); } } } catch {} }, 120000); // failsafe
   v.onscroll = null;
   try { clearInterval(homePoll); } catch {} homePoll = null;
   // Pull fresh live-engine state every time (engines finish starting in the
@@ -422,7 +427,7 @@ async function viewHome() {
     // Stremio live refresh (cache already on screen).
     for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired))) {
       const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
-      live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => { if (items && items.length) pushLive(title, items, stLoader(a, c), 'st:none', rk, false); }).catch(() => {});
+      live(stLoader(a, c)(1), 12000, a.manifest.name).then(items => { if (items && items.length) pushLive(title, items, stLoader(a, c), 'st:none', rk, false); }).catch(() => {});
     }
     // Engine rows: cached instantly, live in parallel with a hard cap each.
     // One slow/dead provider can no longer stall the rest.
@@ -442,7 +447,7 @@ async function viewHome() {
               pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, true);
           } catch {}
           if (tab !== 'home') return;
-          const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
+          const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 12000, p.name);
           if (tab !== 'home') return;
           for (const r of (rs || []).filter(r => r.items.length).slice(0, 3)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, false);
         } catch (e) { feedFailLive(pend, 'csrow:' + ckey, title0, (e && e.message) || e); }
@@ -458,7 +463,7 @@ async function viewHome() {
               if (cached && cached.length) pushLive(title, cached, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, true);
             } catch {}
             if (tab !== 'home') return;
-            const items = await live(api('hk:catalog', p.id, cat.id, 1), 25000, p.name);
+            const items = await live(api('hk:catalog', p.id, cat.id, 1), 12000, p.name);
             if (tab !== 'home') return;
             pushLive(title, items, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, false);
           } catch (e) { feedFailLive(pend, 'hkrow:' + ckey, title, (e && e.message) || e); }
@@ -478,7 +483,7 @@ async function viewHome() {
     if (kind === 'st') {
       const a = (S.addons || []).find(x => x.base === id);
       if (a) {
-        const jobs = (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).map(c => live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => paint1(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c))).catch(() => {}));
+        const jobs = (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).map(c => live(stLoader(a, c)(1), 12000, a.manifest.name).then(items => paint1(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c))).catch(() => {}));
         await Promise.allSettled(jobs);
         finishFeed(a.manifest.name || 'addon', '');
       }
@@ -487,14 +492,13 @@ async function viewHome() {
       const prov = installedProviders().find(p => PKEY(p.kind, p.id) === sel);
       try {
         const defs = await api('nuvio:rows');
-        if (!feedOk()) return;
-        const jobs = (defs || []).map(def => live(api('nuvio:catalog', def.id, 1), 25000, 'Nuvio').then(items => paint1(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, (items || []).map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })))).catch(() => {}));
+        const jobs = (defs || []).map(def => live(api('nuvio:catalog', def.id, 1), 12000, 'Nuvio').then(items => paint1(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, (items || []).map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })))).catch(() => {}));
         await Promise.allSettled(jobs);
         finishFeed((prov && prov.name) || 'Nuvio', '');
       } catch {}
     } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
       if (p && p.hasMainPage) {
-        const jobs = (p.mainPage || []).map(mp => live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name).then(rs => { if (!feedOk()) return; for (const r of ((rs || []).filter(r => r.items && r.items.length)).slice(0, 4)) { if (painted >= MAXR || !feedOk()) return; paint1(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } }).catch(() => {}));
+        const jobs = (p.mainPage || []).map(mp => live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 12000, p.name).then(rs => { if (!feedOk()) return; for (const r of ((rs || []).filter(r => r.items && r.items.length)).slice(0, 4)) { if (painted >= MAXR || !feedOk()) return; paint1(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } }).catch(() => {}));
         await Promise.allSettled(jobs);
         finishFeed(p.name, 'cs');
       } else {
@@ -503,7 +507,7 @@ async function viewHome() {
     } else if (kind === 'hk') {
       const liveP = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
       if (liveP) {
-        const jobs = (liveP.catalogs || []).map(cat => live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name).then(items => { try { paint1(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, items, async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch {} }).catch(() => {}));
+        const jobs = (liveP.catalogs || []).map(cat => live(api('hk:catalog', liveP.id, cat.id, 1), 12000, liveP.name).then(items => { try { paint1(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, items, async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch {} }).catch(() => {}));
         await Promise.allSettled(jobs);
         finishFeed(liveP.name, 'hk');
       } else {
@@ -515,12 +519,16 @@ async function viewHome() {
       rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
     }
   }
-  showHero();
-  bindRetry(rows);
-  if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
+  if (feedOk()) {
+    showHero();
+    bindRetry(rows);
+    if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
+  }
   // Engines boot async (JVM cold start) — re-check while on home and fill in
   // catalogue rows the moment they go live, preserving scroll position.
   armPoll();
+  homeLoading = false;
+  if (homeQueued && tab === 'home') { homeQueued = false; try { views.home(); } catch {} }
 }
 // Home live-update poll, callable from both the full load and the stash-restore path.
 function armPoll() {
@@ -529,6 +537,7 @@ function armPoll() {
   try { clearInterval(homePoll); } catch {}
   homePoll = setInterval(async () => {
     if (tab !== 'home') { try { clearInterval(homePoll); } catch {} homePoll = null; return; }
+    if (homeLoading) return; // a load is in flight — never wipe it mid-flight
     try {
       const a = await api('cs:status').catch(() => null), b = await api('hk:status').catch(() => null);
       if (a && a.providers) S.csProviders = a.providers;
@@ -559,11 +568,12 @@ function openProfDialog() {
     <div class="box">${list.map(p => `<div class="item"><span class="av">${esc(String(p.name || '?').slice(0, 1).toUpperCase())}</span><b class="sp">${esc(p.name)}</b>${p.id === cur ? '<span class="tag">active</span>' : ''}${p.id !== cur ? `<button class="btn sm" data-use="${esc(p.id)}">Switch</button>` : ''}${list.length > 1 ? `<button class="btn ghost sm" data-del="${esc(p.id)}">Delete</button>` : ''}</div>`).join('')}</div>
     <div class="flex" style="margin-top:12px"><input class="in" id="profname" placeholder="New profile name…" maxlength="24"><button class="btn" id="profadd">+ Add</button><span class="sp"></span><button class="btn ghost" id="profdone">Done</button></div></div>`;
     $('#profdone').onclick = () => modal.hidden = true;
-    const add = () => { const n = $('#profname').value.trim().slice(0, 24); if (!n) return; const id = 'p' + Date.now().toString(36); const l = profAll(); l.push({ id, name: n }); try { localStorage.setItem('hikari:profiles', JSON.stringify(l)); localStorage.setItem('hikari:profile', id); } catch {} homeAlive = null; paintAvatar(); render(); (views[tab] || views.home)(); toast('Switched to ' + n); };
+    const swapTo = guard(async (id) => { try { S = await api('profile:switch', id); } catch (e) { toast('Profile switch failed: ' + e.message); return; } try { localStorage.setItem('hikari:profile', id); } catch {} homeAlive = null; paintAvatar(); modal.hidden = true; (views[tab] || views.home)(); });
+    const add = () => { const n = $('#profname').value.trim().slice(0, 24); if (!n) return; const id = 'p' + Date.now().toString(36); const l = profAll(); l.push({ id, name: n }); try { localStorage.setItem('hikari:profiles', JSON.stringify(l)); } catch {} swapTo(id); toast('Created profile ' + n); };
     $('#profadd').onclick = add;
     $('#profname').onkeydown = (e) => { if (e.key === 'Enter') add(); };
-    modal.querySelectorAll('[data-use]').forEach(b => b.onclick = () => { try { localStorage.setItem('hikari:profile', b.dataset.use); } catch {} homeAlive = null; paintAvatar(); modal.hidden = true; (views[tab] || views.home)(); });
-    modal.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { let l = profAll().filter(p => p.id !== b.dataset.del); if (!l.length) l = [{ id: 'default', name: 'M' }]; try { localStorage.setItem('hikari:profiles', JSON.stringify(l)); if (profId() === b.dataset.del) localStorage.setItem('hikari:profile', l[0].id); } catch {} homeAlive = null; paintAvatar(); render(); });
+    modal.querySelectorAll('[data-use]').forEach(b => b.onclick = () => swapTo(b.dataset.use));
+    modal.querySelectorAll('[data-del]').forEach(b => b.onclick = guard(async () => { try { await api('profile:delete', b.dataset.del); } catch {} let l = profAll().filter(p => p.id !== b.dataset.del); if (!l.length) l = [{ id: 'default', name: 'M' }]; let cur = profId(); if (!l.some(p => p.id === cur)) cur = l[0].id; try { localStorage.setItem('hikari:profiles', JSON.stringify(l)); localStorage.setItem('hikari:profile', cur); } catch {} try { S = await api('profile:switch', cur); } catch {} homeAlive = null; paintAvatar(); render(); if (tab !== 'home') (views[tab] || views.home)(); }));
   };
   render();
 }
@@ -997,12 +1007,14 @@ function srvChipsHtml(servers, f, pfx) {
   const engOrder = ENGS.map(e => e[0]);
   const ecount = {}, present = new Set();
   for (const s of servers) { const k = engineOf(s); ecount[k] = (ecount[k] || 0) + 1; present.add(k); }
-  const engChips = [['all', 'All', null, servers.length]].concat(engOrder.filter(k => k !== 'all' && present.has(k)).map(k => [k, engLabel(k), (ENGS.find(e => e[0] === k) || [])[2], ecount[k]]));
+  // With a single engine/source the filter row is noise (and two "All" pills) — hide it.
+  const multiEng = engOrder.filter(k => k !== 'all' && present.has(k)).length > 1;
+  const engChips = multiEng ? [['all', 'All', null, servers.length]].concat(engOrder.filter(k => k !== 'all' && present.has(k)).map(k => [k, engLabel(k), (ENGS.find(e => e[0] === k) || [])[2], ecount[k]])) : [];
   const groups = srvGroups(servers);
   const quals = [...new Set(servers.map(qOf))].sort((a, b) => qRank(b) - qRank(a) || (a < b ? -1 : 1));
   const qCount = (w) => servers.filter(s => qOf(s) === w).length;
-  return `<div class="schips eng">${engChips.map(([k, l, dot, n]) => `<button class="chip${f.eng === k ? ' on' : ''}" data-${pfx}e="${esc(k)}">${dot ? `<span class="edot" style="background:${dot}"></span>` : ''}${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>`
-  + `<div class="schips src">${[[ 'all', `All sources`, servers.length ]].concat(groups.map(g => [g.name, g.name, g.rows.length])).map(([k, l, n]) => `<button class="chip${f.src === k ? ' on' : ''}" data-${pfx}s="${esc(k)}">${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>`
+  return (multiEng ? `<div class="schips eng">${engChips.map(([k, l, dot, n]) => `<button class="chip${f.eng === k ? ' on' : ''}" data-${pfx}e="${esc(k)}">${dot ? `<span class="edot" style="background:${dot}"></span>` : ''}${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>` : '')
+  + (groups.length > 1 ? `<div class="schips src">${[[ 'all', `All sources`, servers.length ]].concat(groups.map(g => [g.name, g.name, g.rows.length])).map(([k, l, n]) => `<button class="chip${f.src === k ? ' on' : ''}" data-${pfx}s="${esc(k)}">${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>` : '')
   + `<div class="sfilter"><input class="in" id="${pfx}q" placeholder="Search servers…" value="${esc(f.text)}"><span class="sp"></span>${[['all', 'Any quality', servers.length]].concat(quals.map(w => [w, w, qCount(w)])).map(([k, l, n]) => `<button class="chip${f.qual === k ? ' on' : ''}" data-${pfx}q="${esc(k)}">${esc(l)} <span class="n">${n}</span></button>`).join('')}</div>`;
 }
 function srvBindChips(root, servers, f, rerender, pfx) {
@@ -1262,7 +1274,7 @@ function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
       if (gen !== window.__playGen) return reject(new Error('superseded'));
       vid.addEventListener('playing', ok, { once: true });
       vid.addEventListener('error', onErr, { once: true });
-      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {} hls.loadSource(item.url); hls.attachMedia(vid); }
+      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {} try { hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setTimeout(syncAudBtn, 400)); } catch {} hls.loadSource(item.url); hls.attachMedia(vid); }
       else { try { vid.src = item.url; } catch (e) { return fail(e); } }
       setupQualMenu();
       try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
@@ -1401,6 +1413,32 @@ window.openPlayerServers = () => {
   };
   draw();
 };
+// Player episodes: backfill TMDB stills so every episode shows its own
+// thumbnail (not the same provider image on all) — same source detail uses.
+let epImgFilling = null;
+async function ensurePlayerEpImages() {
+  const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length || c.epImgDone) return;
+  if (c.eps.every(e => e.image)) { c.epImgDone = true; return; }
+  if (epImgFilling) { try { await epImgFilling; } catch {} return; }
+  epImgFilling = (async () => {
+    const cc = window.__playerCtx; if (!cc || !cc.eps) return;
+    let tid = cc.meta.tmdb || (String(cc.meta.id || '').match(/^tmdb:(\d+)/) || [])[1] || (String(cc.meta.src || '').match(/^tmdb:(\d+)/) || [])[1];
+    if (!tid && cc.meta.name) { try { const f = await api('meta:full', cc.meta.name, cc.meta.type === 'movie' ? 'movie' : 'series', cc.meta.year); tid = f && (f.id || (f.meta && f.meta.tmdb)); } catch {} }
+    if (!tid) return;
+    let sn = 1; for (const e of cc.eps) { const m = String(e.title || '').match(/S(\d+)\s*E/i) || String(e.id || '').match(/:(\d+):/); if (m) { sn = +m[1]; break; } }
+    let list = null;
+    try { list = await api('meta:season', +tid, sn); } catch {}
+    if (!list || !list.length) return;
+    const byN = {}; for (const e of list) if (e && e.n != null && e.still) byN[e.n] = e.still;
+    cc.eps.forEach((e, i) => { if (!e.image) { const st = byN[epNumOf(e, i)]; if (st) e.image = st; } });
+    cc.epImgDone = true;
+    try {
+      const dr = $('#drawer');
+      if (dr && !dr.hidden && dr.dataset.k === 'Episodes' && window.__playerCtx === cc) dr.querySelectorAll('.eprow').forEach(row => { const e = cc.eps[+row.dataset.ep]; if (e && e.image) { const t = row.querySelector('.epthumb'); if (t) t.style.backgroundImage = `url('${e.image}')`; } });
+    } catch {}
+  })();
+  try { await epImgFilling; } catch {} finally { epImgFilling = null; }
+}
 window.openPlayerEpisodes = () => {
   const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return toast('This plays a single movie.');
   const dr = $('#drawer');
@@ -1417,6 +1455,7 @@ window.openPlayerEpisodes = () => {
     }).join('') + `</div>`;
   $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); };
   dr.querySelectorAll('[data-ep]').forEach(b => b.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); playEpisode(+b.dataset.ep); });
+  ensurePlayerEpImages().catch(() => {});
 };
 async function playEpisode(i) {
   const c0 = window.__playerCtx; if (!c0 || !c0.eps || !c0.eps[i]) return;
@@ -1449,7 +1488,7 @@ async function playEpisode(i) {
 }
 vid.onplaying = () => { stallTouch(); ploadHide(); };
 vid.onwaiting = () => { if (!vid.ended) ploadShow(null, null, 'Buffering…'); };
-let closePlayer = () => { window.__playGen = (window.__playGen || 0) + 1; try { playToken++; } catch {} vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; } catch {} try { closePops(); } catch {} try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {} window.__playerCtx = null; $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
+let closePlayer = () => { window.__playGen = (window.__playGen || 0) + 1; try { playToken++; } catch {} vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; const ab = $('#paudbtn'); if (ab) ab.textContent = 'Audio'; } catch {} try { closePops(); } catch {} try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {} window.__playerCtx = null; $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
 const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
@@ -1462,7 +1501,7 @@ $('#pqual').onchange = (e) => { try { if (hls) hls.currentLevel = +e.target.valu
 // ---- redesigned chrome: transport, popups, fit, speed, titles ----
 const SPEEDS = [0.5, 1, 1.25, 1.5, 2];
 const FITS = [['contain', 'Fit'], ['cover', 'Crop'], ['fill', 'Stretch']];
-const closePops = () => ['psubpop', 'pqualpop', 'pmorepop'].forEach(id => { const el = document.getElementById(id); if (el) el.hidden = true; });
+const closePops = () => ['psubpop', 'pqualpop', 'paudpop', 'pmorepop'].forEach(id => { const el = document.getElementById(id); if (el) el.hidden = true; });
 const togglePop = (id) => { const el = document.getElementById(id); if (!el) return; const was = el.hidden; closePops(); el.hidden = !was; };
 const xclick = (label) => { const b = [...document.querySelectorAll('#xbar button')].find(x => x.dataset.x === label); if (b) b.click(); else toast('Not available right now'); };
 const applyFit = (label) => { const f = FITS.find(x => x[1] === label) || FITS[0]; vid.style.objectFit = f[0]; const b = $('#pfit'); if (b) b.textContent = f[1]; };
@@ -1475,7 +1514,7 @@ $('#pstats').onclick = () => xclick('Stats');
 $('#ppip').onclick = () => xclick('PiP');
 $('#pspeedbtn').onclick = () => { const i = (SPEEDS.indexOf(Math.round(vid.playbackRate * 100) / 100) + 1 + SPEEDS.length) % SPEEDS.length; vid.playbackRate = SPEEDS[i]; try { $('#pspeed').value = String(SPEEDS[i]); } catch {} $('#pspeedbtn').textContent = SPEEDS[i] + 'x'; };
 $('#pfit').onclick = cycleFit;
-document.addEventListener('click', (e) => { if (e.target.closest && (e.target.closest('.ppop') || e.target.closest('#psubbtn,#pqualbtn,#pmore'))) return; closePops(); }, true);
+document.addEventListener('click', (e) => { if (e.target.closest && (e.target.closest('.ppop') || e.target.closest('#psubbtn,#pqualbtn,#paudbtn,#pmore'))) return; closePops(); }, true);
 const syncSubBtn = () => {
   const tracks = [...vid.textTracks], cur = tracks.findIndex(t => t.mode === 'showing');
   const b = $('#psubbtn'); if (b) b.textContent = cur >= 0 && tracks[cur] ? (tracks[cur].label || 'Subtitles') : 'Subtitles off';
@@ -1484,13 +1523,60 @@ const syncSubBtn = () => {
   // so gating on visibility left it permanently empty (the "black bar").
   if (pop) {
     const pend = (window.__pendingSubs || []).map((p, i) => ({ p, i })).filter(({ p }) => !p.done);
-    pop.innerHTML = `<div class="pphead">SUBTITLES</div>` + [{ label: 'Subtitles off', i: -1 }].concat(tracks.map((t, i) => ({ label: t.label || t.language || ('Subtitle ' + (i + 1)), i }))).map(o => `<button class="${o.i === cur ? 'on' : ''}" data-sub="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('')
+    pop.innerHTML = `<div class="pphead">SUBTITLES</div><button data-net>🌐 Load from internet…</button>` + [{ label: 'Subtitles off', i: -1 }].concat(tracks.map((t, i) => ({ label: t.label || t.language || ('Subtitle ' + (i + 1)), i }))).map(o => `<button class="${o.i === cur ? 'on' : ''}" data-sub="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('')
       + pend.map(({ p, i }) => `<button data-pend="${i}">○ ${esc(p.label)}${p.from ? ' · ' + esc(p.from) : ''}</button>`).join('');
     pop.querySelectorAll('[data-sub]').forEach(x => x.onclick = () => { const v = +x.dataset.sub; [...vid.textTracks].forEach((t, i) => t.mode = i === v ? 'showing' : 'disabled'); try { $('#psub').value = String(v); } catch {} syncSubBtn(); });
     pop.querySelectorAll('[data-pend]').forEach(x => x.onclick = () => loadPendingSub(+x.dataset.pend));
+    const nsb = pop.querySelector('[data-net]');
+    if (nsb) nsb.onclick = () => { closePops(); openNetSubs(); };
   }
 };
 $('#psubbtn').onclick = (e) => { e.stopPropagation(); const pop = $('#psubpop'); if (pop && pop.hidden) syncSubBtn(); togglePop('psubpop'); };
+// Internet subtitles: search free sources, download, apply to the playing video.
+const NETLANGS = [['english', 'English'], ['hindi', 'Hindi'], ['spanish', 'Spanish'], ['french', 'French'], ['german', 'German'], ['portuguese', 'Portuguese'], ['arabic', 'Arabic'], ['italian', 'Italian'], ['dutch', 'Dutch'], ['russian', 'Russian'], ['turkish', 'Turkish'], ['indonesian', 'Indonesian']];
+function addNetTrack(label, vtt) {
+  const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = label;
+  tr.src = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+  vid.appendChild(tr);
+  const show = () => { try { [...vid.textTracks].forEach(t => t.mode = 'disabled'); [...vid.textTracks][[...vid.textTracks].length - 1].mode = 'showing'; } catch {} try { refreshSubSelect(); syncSubBtn(); } catch {} };
+  tr.addEventListener('load', show);
+  setTimeout(show, 900); setTimeout(() => { try { refreshSubSelect(); syncSubBtn(); } catch {} }, 1500);
+}
+function openNetSubs() {
+  const c = window.__playerCtx, meta = (c && c.meta) || {};
+  const t = (c && c.title) || '';
+  let sn = 1, en = null;
+  const m = String(t).match(/S(\d+)\s*E(\d+)/i); if (m) { sn = +m[1]; en = +m[2]; }
+  const modal = $('#modal'); modal.hidden = false; modal.classList.add('overplayer');
+  const bye = () => { modal.hidden = true; modal.classList.remove('overplayer'); };
+  modal.onclick = (e) => { if (e.target === modal) bye(); };
+  modal.innerHTML = `<div class="sheet"><div class="flex"><h1 class="sp" style="font-size:22px">Subtitles from internet</h1><button class="btn ghost sm" id="nsx">✕</button></div>
+  <p class="mute">Free sources — search, pick one, it downloads and applies instantly.</p>
+  <div class="flex" style="flex-wrap:wrap;gap:8px;margin:10px 0"><input class="in" id="nsq" style="flex:2;min-width:200px" value="${esc(meta.name || '')}" placeholder="Movie or series name"><input class="in" id="nsse" style="max-width:110px" value="${en != null ? `S${sn}E${en}` : ''}" placeholder="S1E1"><select id="nsl">${NETLANGS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select><button class="btn" id="nsgo">Search</button></div>
+  <div class="box" id="nsres"><span class="mute">Type a title and hit Search.</span></div></div>`;
+  $('#nsx').onclick = bye;
+  const run = guard(async () => {
+    const q = $('#nsq').value.trim(); if (!q) return toast('Type a title first');
+    const se = ($('#nsse').value.trim().match(/S?(\d+)\s*E(\d+)/i) || []);
+    const nsl = $('#nsl'), lang = nsl.options[nsl.selectedIndex].text;
+    const box = $('#nsres');
+    box.innerHTML = '<div class="empty">Searching…</div>';
+    let res = [];
+    try { res = await api('subs:search', { q, season: se[1] ? +se[1] : (meta.type === 'movie' ? null : sn), ep: se[2] ? +se[2] : en, lang }); }
+    catch (e) { box.innerHTML = `<div class="empty">Search failed: ${esc(e.message)}</div>`; return; }
+    if (!res || !res.length) { box.innerHTML = '<div class="empty">No subtitles found — try another title or language.</div>'; return; }
+    box.innerHTML = res.map((r, i) => `<div class="item"><span class="sp"><b>${esc(r.lang || 'sub')}</b> <span class="mute">${esc((r.release || r.label || '').slice(0, 100))}</span></span><button class="btn sm" data-nssub="${i}">Use</button></div>`).join('');
+    box.querySelectorAll('[data-nssub]').forEach(b => b.onclick = guard(async () => {
+      b.textContent = '…';
+      try {
+        const d = await api('subs:get', res[+b.dataset.nssub].url);
+        addNetTrack(d.label, d.vtt);
+        bye(); toast('Subtitle applied: ' + d.label);
+      } catch (e) { b.textContent = 'Use'; toast('Download failed: ' + e.message); }
+    }));
+  });
+  $('#nsgo').onclick = run;
+}
 const syncQualBtn = () => {
   const sel = $('#pqual'), b = $('#pqualbtn'); if (!b) return;
   const cur = sel ? sel.value : '-1';
@@ -1502,6 +1588,27 @@ const syncQualBtn = () => {
   }
 };
 $('#pqualbtn').onclick = (e) => { e.stopPropagation(); togglePop('pqualpop'); syncQualBtn(); };
+// Audio tracks: HLS renditions first, native multi-audio MP4s second.
+const syncAudBtn = () => {
+  const b = $('#paudbtn'); if (!b) return;
+  const hlsA = (typeof hls !== 'undefined' && hls && hls.audioTracks) || [];
+  const natA = [...(vid.audioTracks || [])];
+  const n = hlsA.length || natA.length;
+  if (b) b.textContent = n > 1 ? `Audio (${n})` : 'Audio';
+  const pop = $('#paudpop');
+  if (pop && !pop.hidden) {
+    const cur = hlsA.length ? hls.audioTrack : natA.findIndex(t => t.enabled);
+    const rows = hlsA.length ? hlsA.map((t, i) => ({ label: t.name || t.lang || ('Audio ' + (i + 1)), i })) : natA.map((t, i) => ({ label: t.label || t.language || t.id || ('Audio ' + (i + 1)), i }));
+    pop.innerHTML = `<div class="pphead">AUDIO</div>` + (rows.length > 1 ? rows.map(o => `<button class="${o.i === cur ? 'on' : ''}" data-au="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('') : '<div class="empty">Only one audio track on this stream.</div>');
+    pop.querySelectorAll('[data-au]').forEach(x => x.onclick = () => {
+      const i = +x.dataset.au;
+      try { if (hlsA.length) hls.audioTrack = i; else natA.forEach((t, j) => t.enabled = j === i); } catch (e) { toast(e.message); }
+      syncAudBtn();
+    });
+  }
+};
+$('#paudbtn').onclick = (e) => { e.stopPropagation(); togglePop('paudpop'); syncAudBtn(); };
+vid.addEventListener('loadedmetadata', syncAudBtn);
 $('#pmore').onclick = (e) => {
   e.stopPropagation();
   const pop = $('#pmorepop');
@@ -1720,7 +1827,7 @@ async function viewSettings() {
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
 // ---------- home DOM stash: leaving home parks the live DOM; coming back
 // restores it instantly instead of reloading every catalogue ----------
-let homeAlive = null;
+let homeAlive = null, homeLoading = false, homeQueued = false;
 const homeKey = () => 'home:' + selProv() + '|' + (multiOn() ? '1' : '0') + '|' + JSON.stringify((S.settings && S.settings.feedOrder) || []) + '|' + JSON.stringify((S.settings && S.settings.feedOff) || []);
 const homeSig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), !!S.csRunning, !!S.hkRunning]);
 const stashHome = () => {
@@ -1735,6 +1842,6 @@ const stashHome = () => {
 const go = guard(async (t) => { if (tab === 'home' && t !== 'home') stashHome(); window.__homeGen = (window.__homeGen || 0) + 1; try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { clearInterval(window.__heroT); } catch {} window.__heroT = null; try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => go(b.dataset.tab));
 try { const av = document.getElementById('avatar'); if (av) av.onclick = () => openProfDialog(); paintAvatar(); } catch {}
-go('home');
+(async () => { try { const pid = profId(); if (pid !== 'default') S = await api('profile:switch', pid); } catch {} go('home'); })();
 // Notify once per launch when a newer build exists (unless the user opted out).
 if (!window.__updChecked) { window.__updChecked = true; setTimeout(async () => { try { if ((S.settings || {}).autoUpdate === false) return; const r = await api('update:check'); if (r && r.update) toast(`Update ${r.latest} available — see Settings › General`); } catch {} }, 9000); }
