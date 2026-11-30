@@ -69,7 +69,7 @@ const _pfl = playFromList; playFromList = async (...a) => {
     if (c && g0 === window.__playGen && c.gen === window.__playGen) {
       ctx.s = c.servers[c.sidx]; ctx.t = c.title; ctx.url = vid.currentSrc || ctx.url; ctx.meta = c.meta;
       api('rpc:set', { details: c.meta?.name || c.title, state: c.title, image: c.meta?.poster }).catch(() => {});
-      const saved = LS.get('hikari:pos', {})[ctx.url];
+      const saved = LS.get(pk('pos'), {})[ctx.url];
       if (saved && saved.pos > 20) { vid.currentTime = saved.pos; toast('Resumed at ' + fmt(saved.pos)); }
     }
   } catch {}

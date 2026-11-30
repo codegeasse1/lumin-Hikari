@@ -13,9 +13,21 @@ const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e)
 const refresh = async () => { S = await api('store:get'); };
 
 const card = (m) => `<div class="card" tabindex="0" data-m='${esc(JSON.stringify({ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }))}'><div class="img" style="background-image:url('${esc(m.poster || '')}')"><span class="cbadge">${esc((m.type || '').toLowerCase() === 'series' ? 'SERIES' : 'MOVIE')}</span></div><p>${esc(m.name)}</p><small>${esc(m.releaseInfo || m.year || m.src || '')}</small></div>`;
-const favList = () => { try { return JSON.parse(localStorage.getItem('hikari:fav')) || []; } catch { return []; } };
+const favList = () => { try { return JSON.parse(localStorage.getItem(pk('fav'))) || []; } catch { return []; } };
 const isFav = (m) => favList().some(x => String(x.id) === String(m.id));
-const toggleFav = (m) => { let f = favList(); f = isFav(m) ? f.filter(x => String(x.id) !== String(m.id)) : [{ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }, ...f]; localStorage.setItem('hikari:fav', JSON.stringify(f)); };
+const toggleFav = (m) => { let f = favList(); f = isFav(m) ? f.filter(x => String(x.id) !== String(m.id)) : [{ id: m.id, type: m.type, name: m.name, poster: m.poster, base: m.base, src: m.src, tmdb: m.tmdb }, ...f]; localStorage.setItem(pk('fav'), JSON.stringify(f)); };
+// ---------- profiles: every profile owns its own library namespace ----------
+const profAll = () => { try { const a = JSON.parse(localStorage.getItem('hikari:profiles')) || []; return a.length ? a : [{ id: 'default', name: 'M' }]; } catch { return [{ id: 'default', name: 'M' }]; } };
+const profId = () => localStorage.getItem('hikari:profile') || 'default';
+const profName = () => (profAll().find(p => p.id === profId()) || { name: 'M' }).name || 'M';
+const pk = (k) => 'hikari:' + profId() + ':' + k;
+try {
+  if (!localStorage.getItem('hikari:profiles')) localStorage.setItem('hikari:profiles', JSON.stringify([{ id: 'default', name: 'M' }]));
+  if (!localStorage.getItem('hikari:profile')) localStorage.setItem('hikari:profile', 'default');
+  // one-time: the shared library becomes the default profile's library
+  for (const k of ['fav', 'cw', 'pos', 'sub']) { const o = 'hikari:' + k, n = 'hikari:default:' + k; if (localStorage.getItem(n) == null && localStorage.getItem(o) != null) localStorage.setItem(n, localStorage.getItem(o)); }
+} catch {}
+const paintAvatar = () => { try { const a = document.getElementById('avatar'); if (a) a.textContent = String(profName()).trim().slice(0, 1).toUpperCase() || 'M'; } catch {} };
 const bindCards = (root) => root.querySelectorAll('.card').forEach(c => { c.onclick = () => openDetail(JSON.parse(c.dataset.m)); c.onkeydown = (e) => { if (e.key === 'Enter') openDetail(JSON.parse(c.dataset.m)); }; });
 
 // ---------- providers / feed ----------
@@ -200,6 +212,26 @@ async function enrichHero(item) {
 
 async function viewHome() {
   const v = $('#view');
+  // Fast path: parked DOM from the same provider set → restore instantly.
+  if (homeAlive && homeAlive.key === homeKey() && homeAlive.holder) {
+    let ok = false;
+    try {
+      try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); if (st && st.errors) S.csErrors = st.errors; } catch {}
+      try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); if (st && st.errors) S.hkErrors = st.errors; } catch {}
+      ok = homeSig() === homeAlive.sig;
+    } catch {}
+    if (ok) {
+      const stash = homeAlive; homeAlive = null;
+      v.onscroll = null;
+      v.innerHTML = '';
+      v.append(...stash.holder.childNodes);
+      v.scrollTop = stash.scroll || 0;
+      try { window.__heroRestart && window.__heroRestart(); } catch {}
+      armPoll();
+      return;
+    }
+    homeAlive = null; // engines changed while away — full reload below
+  }
   v.onscroll = null;
   try { clearInterval(homePoll); } catch {} homePoll = null;
   // Pull fresh live-engine state every time (engines finish starting in the
@@ -229,6 +261,7 @@ async function viewHome() {
   };
   const paintDots = () => { const d = $('#hdots'); if (!d) return; d.innerHTML = heroCands.map((_, i) => `<button class="${i === hi ? 'on' : ''}" data-h="${i}"></button>`).join(''); d.querySelectorAll('button').forEach(b => b.onclick = () => { heroStop(); paintHero(+b.dataset.h); heroStart(); }); };
   const heroStart = () => { heroStop(); try { window.__heroT = setInterval(() => { if (tab !== 'home' || !$('#hfeat')) return heroStop(); paintHero(hi + 1); }, 15000); } catch {} };
+  window.__heroRestart = heroStart; // stash-restore path re-arms rotation
   const heroStop = () => { try { clearInterval(window.__heroT); } catch {} window.__heroT = null; };
   const paintHero = async (i) => {
     if (!heroCands.length || tab !== 'home') return;
@@ -292,12 +325,18 @@ async function viewHome() {
     return `<div class="rowhead"><h2><span class="racc"></span>${main}</h2>${tag ? `<span class="provtag">${esc(tag)}</span>` : ''}<span class="sp"></span>${btn}<button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button></div>`;
   };
   const bindNav = (root) => root.querySelectorAll('[data-rnav]').forEach(b => b.onclick = () => { const row = b.closest('.rowhead').nextElementSibling; if (row && row.scrollBy) row.scrollBy({ left: row.clientWidth * 0.8 * +b.dataset.rnav, behavior: 'smooth' }); });
+  // Feed generation: switching provider/tab bumps it so late responses from a
+  // previous load can never paint into (or freeze) the new view.
+  const fgen = ++window.__feedGen;
+  const feedOk = () => tab === 'home' && fgen === window.__feedGen;
+  let feedMore = false;
+  const paintRows = () => { try { rows.innerHTML = html + (feedMore ? '<div class="empty">Loading more…</div>' : ''); } catch {} };
   const push = (title, items, loader) => {
-    if (!(items && items.length)) return;
+    if (!(items && items.length) || !feedOk()) return;
     heroSlide(items.find(x => x.background) || items[0]);
     let btn = '';
     if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(title.replace(/<[^>]*>/g, '')); btn = `<button class="shall" data-showall="${idx}">Show all</button>`; }
-    html += `${rowHead(title, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows); bindNav(rows);
+    html += `${rowHead(title, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`; paintRows(); bindCards(rows); bindShowAll(rows); bindNav(rows);
   };
   const bindShowAll = (root) => root.querySelectorAll('[data-showall]').forEach(b => b.onclick = () => openShowAll(rowTitles[+b.dataset.showall] || 'All', rowLoaders[+b.dataset.showall]));
   // Full-page catalogue browser with unlimited pagination (a real screen with a
@@ -351,7 +390,7 @@ async function viewHome() {
     views.home();
   }));
   const pushLive = (titleHtml, items, loader, pendKey, rowKey, cached) => {
-    if (!(items && items.length) || tab !== 'home' || !document.body.contains(rows)) return;
+    if (!(items && items.length) || tab !== 'home' || fgen !== window.__feedGen || !document.body.contains(rows)) return;
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
     const rk = rowKeyFor(rowKey);
     let btn = '';
@@ -363,7 +402,7 @@ async function viewHome() {
     bindCards(rows); bindShowAll(rows); bindRetry(rows); bindNav(rows);
   };
   const feedFailLive = (pendKey, rowKey, titleHtml, msg) => {
-    if (tab !== 'home' || !document.body.contains(rows)) return;
+    if (tab !== 'home' || fgen !== window.__feedGen || !document.body.contains(rows)) return;
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
     if (rows.querySelector(`[data-prow="${CSS.escape(pendKey)}"]`)) return; // already showing something (cache) for this provider
     rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}</div></div>`);
@@ -428,70 +467,45 @@ async function viewHome() {
     })()));
   } else {
     const { kind, id } = PSPLIT(sel);
+    // Progressive catalogue load: every request fires at once and each shelf
+    // paints the moment it lands (max 7 rows per provider). Nothing waits for
+    // the slowest request, and the feed generation drops late responses.
+    let painted = 0;
+    const MAXR = 7;
+    feedMore = true; paintRows();
+    const paint1 = (title, items, loader) => { if (!feedOk() || painted >= MAXR || !(items && items.length)) return; push(title, items, loader); painted++; showHero(); };
+    const finishFeed = (label, retry) => { feedMore = false; if (!feedOk()) return; paintRows(); showHero(); if (!painted) rows.innerHTML = `<div class="empty">Couldn't load ${esc(label)}</div>` + (retry ? `<div style="text-align:center"><button class="btn sm" data-retryeng="${retry}">Retry</button></div>` : ''); };
     if (kind === 'st') {
       const a = (S.addons || []).find(x => x.base === id);
-      // Every catalogue the addon offers gets a shelf, fetched in parallel.
       if (a) {
-        const cats = (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired));
-        const outs = await Promise.allSettled(cats.map(c => live(stLoader(a, c)(1), 25000, a.manifest.name)));
-        for (let i = 0; i < cats.length; i++) {
-          if (tab !== 'home') return;
-          if (outs[i].status !== 'fulfilled') continue;
-          const c = cats[i], items = outs[i].value;
-          if (!(items && items.length)) continue;
-          push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c));
-        }
-        showHero();
+        const jobs = (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).map(c => live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => paint1(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c))).catch(() => {}));
+        await Promise.allSettled(jobs);
+        finishFeed(a.manifest.name || 'addon', '');
       }
     } else if (kind === 'nv') {
       // Nuvio providers get TMDB catalogue shelves (like Hikari Android); streams resolve via the scrapers.
       const prov = installedProviders().find(p => PKEY(p.kind, p.id) === sel);
       try {
         const defs = await api('nuvio:rows');
-        const outs = await Promise.allSettled((defs || []).map(def => live(api('nuvio:catalog', def.id, 1), 25000, 'Nuvio')));
-        for (let i = 0; i < (defs || []).length; i++) {
-          if (tab !== 'home') return;
-          if (outs[i].status !== 'fulfilled') continue;
-          const items = outs[i].value;
-          if (!(items && items.length)) continue;
-          try { push(`${esc(defs[i].title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, items.map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', defs[i].id, pg)).map(m => ({ ...m, src: 'nuvio:row' }))); } catch {}
-        }
-        showHero();
+        if (!feedOk()) return;
+        const jobs = (defs || []).map(def => live(api('nuvio:catalog', def.id, 1), 25000, 'Nuvio').then(items => paint1(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, (items || []).map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })))).catch(() => {}));
+        await Promise.allSettled(jobs);
+        finishFeed((prov && prov.name) || 'Nuvio', '');
       } catch {}
     } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
       if (p && p.hasMainPage) {
-        // Every main page × every row the extension returns — fetched in parallel, painted in order.
-        const mps = p.mainPage || [];
-        const outs = await Promise.allSettled(mps.map(mp => live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name)));
-        let any = false;
-        for (let i = 0; i < mps.length; i++) {
-          if (tab !== 'home') return;
-          if (outs[i].status !== 'fulfilled') continue;
-          const mp = mps[i];
-          for (const r of ((outs[i].value || []).filter(r => r.items && r.items.length)).slice(0, 4)) {
-            push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []));
-            any = true;
-          }
-        }
-        if (!any) rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
+        const jobs = (p.mainPage || []).map(mp => live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name).then(rs => { if (!feedOk()) return; for (const r of ((rs || []).filter(r => r.items && r.items.length)).slice(0, 4)) { if (painted >= MAXR || !feedOk()) return; paint1(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } }).catch(() => {}));
+        await Promise.allSettled(jobs);
+        finishFeed(p.name, 'cs');
       } else {
         rows.innerHTML = `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
       }
     } else if (kind === 'hk') {
       const liveP = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
       if (liveP) {
-        // Every catalogue the extension offers gets a shelf, fetched in parallel.
-        const cats = liveP.catalogs || [];
-        const outs = await Promise.allSettled(cats.map(cat => live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name)));
-        let any = false;
-        for (let i = 0; i < cats.length; i++) {
-          if (tab !== 'home') return;
-          if (outs[i].status !== 'fulfilled') continue;
-          const cat = cats[i], items = outs[i].value;
-          if (!(items && items.length)) continue;
-          try { push(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, items, async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); any = true; } catch {}
-        }
-        if (!any) rows.innerHTML = `<div class="empty">Couldn't load ${esc(liveP.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`;
+        const jobs = (liveP.catalogs || []).map(cat => live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name).then(items => { try { paint1(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, items, async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch {} }).catch(() => {}));
+        await Promise.allSettled(jobs);
+        finishFeed(liveP.name, 'hk');
       } else {
         const fail = hkFailFor(id);
         rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
@@ -506,6 +520,10 @@ async function viewHome() {
   if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
   // Engines boot async (JVM cold start) — re-check while on home and fill in
   // catalogue rows the moment they go live, preserving scroll position.
+  armPoll();
+}
+// Home live-update poll, callable from both the full load and the stash-restore path.
+function armPoll() {
   const sig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), (S.hkErrors || []).length, !!S.csRunning, !!S.hkRunning]);
   let last = sig();
   try { clearInterval(homePoll); } catch {}
@@ -531,6 +549,24 @@ async function viewHome() {
   }, 4000);
 }
 
+// ---------- profiles dialog (sidebar avatar) ----------
+function openProfDialog() {
+  const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
+  const render = () => {
+    const list = profAll(), cur = profId();
+    modal.innerHTML = `<div class="sheet"><h1 style="font-size:22px">Profiles</h1>
+    <p class="mute">Each profile keeps its own My list, Continue watching, resume positions and subtitle settings.</p>
+    <div class="box">${list.map(p => `<div class="item"><span class="av">${esc(String(p.name || '?').slice(0, 1).toUpperCase())}</span><b class="sp">${esc(p.name)}</b>${p.id === cur ? '<span class="tag">active</span>' : ''}${p.id !== cur ? `<button class="btn sm" data-use="${esc(p.id)}">Switch</button>` : ''}${list.length > 1 ? `<button class="btn ghost sm" data-del="${esc(p.id)}">Delete</button>` : ''}</div>`).join('')}</div>
+    <div class="flex" style="margin-top:12px"><input class="in" id="profname" placeholder="New profile name…" maxlength="24"><button class="btn" id="profadd">+ Add</button><span class="sp"></span><button class="btn ghost" id="profdone">Done</button></div></div>`;
+    $('#profdone').onclick = () => modal.hidden = true;
+    const add = () => { const n = $('#profname').value.trim().slice(0, 24); if (!n) return; const id = 'p' + Date.now().toString(36); const l = profAll(); l.push({ id, name: n }); try { localStorage.setItem('hikari:profiles', JSON.stringify(l)); localStorage.setItem('hikari:profile', id); } catch {} homeAlive = null; paintAvatar(); render(); (views[tab] || views.home)(); toast('Switched to ' + n); };
+    $('#profadd').onclick = add;
+    $('#profname').onkeydown = (e) => { if (e.key === 'Enter') add(); };
+    modal.querySelectorAll('[data-use]').forEach(b => b.onclick = () => { try { localStorage.setItem('hikari:profile', b.dataset.use); } catch {} homeAlive = null; paintAvatar(); modal.hidden = true; (views[tab] || views.home)(); });
+    modal.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { let l = profAll().filter(p => p.id !== b.dataset.del); if (!l.length) l = [{ id: 'default', name: 'M' }]; try { localStorage.setItem('hikari:profiles', JSON.stringify(l)); if (profId() === b.dataset.del) localStorage.setItem('hikari:profile', l[0].id); } catch {} homeAlive = null; paintAvatar(); render(); });
+  };
+  render();
+}
 // ---------- provider dialogs ----------
 async function openProvDialog() {
   const modal = $('#modal'); modal.hidden = false; modal.onclick = (e) => { if (e.target === modal) modal.hidden = true; };
@@ -758,7 +794,7 @@ async function openDetail(m) {
       film: IC('<circle cx="12" cy="12" r="10"/><path d="M10 8l6 4-6 4z" fill="currentColor"/>'), markOff: IC('<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/><path d="M12 7v6M9 10h6"/>'), markOn: IC('<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>') };
     const LSg = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
     const favObj = { id: m.id, type: m.type, name: meta.name || m.name, poster: meta.poster || m.poster, base: m.base, src: m.src, tmdb: m.tmdb };
-    const isFav = () => LSg('hikari:fav', []).some(x => x.id === m.id);
+    const isFav = () => LSg(pk('fav'), []).some(x => x.id === m.id);
     const fmtDate = (d) => { try { return new Date(d).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); } catch { return ''; } };
     const badge = (cls, label, val) => `<span class="dx-badge ${cls}"><i>${label}</i>${esc(val)}</span>`;
     const metaBits = [meta.year || meta.releaseInfo, meta.runtime || (facts && facts.runtime ? fmtMin(facts.runtime) : ''), meta.type === 'movie' ? 'Movie' : 'Series'].filter(Boolean);
@@ -790,7 +826,7 @@ async function openDetail(m) {
     $('#dback').onclick = () => go(viewBack && viewBack !== 'detail' ? viewBack : 'home');
     const favBtn = $('#fav'), paintFav = () => { favBtn.innerHTML = isFav() ? ICON.markOn : ICON.markOff; favBtn.classList.toggle('on', isFav()); };
     paintFav();
-    favBtn.onclick = () => { let f = LSg('hikari:fav', []); f = isFav() ? f.filter(x => x.id !== m.id) : [favObj, ...f]; localStorage.setItem('hikari:fav', JSON.stringify(f)); paintFav(); toast(isFav() ? 'Added to My list' : 'Removed from My list'); };
+    favBtn.onclick = () => { let f = LSg(pk('fav'), []); f = isFav() ? f.filter(x => x.id !== m.id) : [favObj, ...f]; localStorage.setItem(pk('fav'), JSON.stringify(f)); paintFav(); toast(isFav() ? 'Added to My list' : 'Removed from My list'); };
     if (trailer) $('#trailer').onclick = () => api('open:external', trailer.url);
     const dm = $('#dmore'); if (dm) dm.onclick = () => { const d = $('#ddesc'); const open = d.classList.toggle('clamp'); dm.textContent = open ? 'Read more' : 'Show less'; };
     page.querySelectorAll('[data-v]').forEach(b => b.onclick = () => api('open:external', videos[+b.dataset.v].url));
@@ -1193,7 +1229,7 @@ setInterval(() => { // stall watchdog: playing but frozen -> skip to the next un
     playFromList(c.servers, nxt, c.title, c.meta, c.eps, c.epIdx, c.gen, vid.currentTime).catch(() => {});
   } catch {}
 }, 5000);
-function tryPlayOnce(s, title, bg, gen, startPos) {
+function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
   return new Promise(async (resolve, reject) => {
     if (gen !== window.__playGen) return reject(new Error('superseded'));
     try {
@@ -1214,7 +1250,7 @@ function tryPlayOnce(s, title, bg, gen, startPos) {
       const my = gen;
       const fail = (e) => { if (my !== window.__playGen) return; try { cleanup(); } catch {} reject(e || new Error('unplayable')); };
       const ok = () => { if (my !== window.__playGen) return; cleanup(); resolve(true); };
-      const to = setTimeout(() => fail(new Error('Timed out — trying next server')), 15000);
+      const to = setTimeout(() => fail(new Error('Timed out — trying next server')), fuseMs || 15000);
       const onErr = () => fail(new Error('Playback error — trying next server'));
       const onHlsErr = (_, d) => { if (d && d.fatal) fail(new Error('Playback error: ' + d.details)); };
       const cleanup = () => { clearTimeout(to); vid.removeEventListener('playing', ok); vid.removeEventListener('error', onErr); if (hls) { try { hls.off(Hls.Events.ERROR, onHlsErr); } catch {} } };
@@ -1243,14 +1279,33 @@ async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos
   const ctx = window.__playerCtx = { servers: [...list], tried: list.map(() => false), sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0, playing: null, collecting: !!(window.__playerCtx && window.__playerCtx.collecting), gen };
   stallTouch();
   const order = [idx || 0, ...list.map((_, i) => i).filter(i => i !== (idx || 0))];
-  let lastErr = null;
-  for (let k = 0; k < order.length; k++) {
-    const i = order[k], s = list[i];
+  // Phase 1 — probe up to ~14 servers at once; the fastest live one plays first.
+  // Torrents/externals can't be probed: they keep top priority and play directly.
+  ploadShow(bg, title, `Probing ${order.length} servers…`);
+  const hdrOf = (s) => s.headers || (s.behaviorHints && s.behaviorHints.proxyHeaders && s.behaviorHints.proxyHeaders.request);
+  const scored = new Map();
+  const jobs = order.map((i) => (async () => {
+    const s = list[i];
+    if (s.externalUrl || (s.infoHash && !s.url)) { scored.set(i, -1); return; }
+    if (!s.url || gen !== window.__playGen) return;
+    try { const r = await api('player:probe', s.url, hdrOf(s)); if (gen === window.__playGen) scored.set(i, (r && r.ms) || 99999); }
+    catch { if (gen === window.__playGen) scored.set(i, 1e12); } // dead — tried last, short fuse
+  })());
+  // Don't let the slowest probe gate playback: rank after 4s, stragglers go last.
+  await Promise.race([Promise.allSettled(jobs), new Promise(r => setTimeout(r, 4000))]);
+  if (gen !== window.__playGen) return;
+  const rankMs = (i) => scored.has(i) ? scored.get(i) : 5e11;
+  const ranked = [...order].sort((a, b) => rankMs(a) - rankMs(b));
+  // Phase 2 — play in speed order with a short fuse each; same path covers the
+  // picked-server fallback (everything else is retried fastest-first).
+  let played = false, lastErr = null, n = 0;
+  for (const i of ranked) {
+    const s = list[i];
     if (gen !== window.__playGen) return;
-    ctx.tried[i] = true;
-    if (k > 0) { toast(`Server ${k + 1}/${order.length}…`); ploadShow(bg, title, `Server ${k + 1}/${order.length}…`); }
+    ctx.tried[i] = true; n++;
+    if (n > 1) { toast(`Server ${n}/${ranked.length}…`); ploadShow(bg, title, `Server ${n}/${ranked.length}…`); }
     try {
-      await tryPlayOnce(s, title, bg, gen, k === 0 ? (startPos || 0) : 0);
+      await tryPlayOnce(s, title, bg, gen, n === 1 ? (startPos || 0) : 0, 10000);
       if (gen !== window.__playGen) return;
       ctx.playing = s;
       const pi = ctx.servers.indexOf(s); if (pi >= 0) ctx.sidx = pi;
@@ -1425,7 +1480,9 @@ const syncSubBtn = () => {
   const tracks = [...vid.textTracks], cur = tracks.findIndex(t => t.mode === 'showing');
   const b = $('#psubbtn'); if (b) b.textContent = cur >= 0 && tracks[cur] ? (tracks[cur].label || 'Subtitles') : 'Subtitles off';
   const pop = $('#psubpop');
-  if (pop && !pop.hidden) {
+  // Always (re)build the list — the button shows the popup right after this,
+  // so gating on visibility left it permanently empty (the "black bar").
+  if (pop) {
     const pend = (window.__pendingSubs || []).map((p, i) => ({ p, i })).filter(({ p }) => !p.done);
     pop.innerHTML = `<div class="pphead">SUBTITLES</div>` + [{ label: 'Subtitles off', i: -1 }].concat(tracks.map((t, i) => ({ label: t.label || t.language || ('Subtitle ' + (i + 1)), i }))).map(o => `<button class="${o.i === cur ? 'on' : ''}" data-sub="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('')
       + pend.map(({ p, i }) => `<button data-pend="${i}">○ ${esc(p.label)}${p.from ? ' · ' + esc(p.from) : ''}</button>`).join('');
@@ -1608,7 +1665,7 @@ async function viewSettings() {
     bindTgl('hwsw', async (on) => { await api('hwaccel:set', !on); S.settings.hwOff = !on; const r = $('#hwre'); if (r) r.hidden = false; toast('Restart to apply'); });
     const re = $('#hwre'); if (re) re.onclick = () => api('app:restart');
   } else if (setTab === 'subs') {
-    const o = (() => { try { return JSON.parse(localStorage.getItem('hikari:sub')) || {}; } catch { return {}; } })();
+    const o = (() => { try { return JSON.parse(localStorage.getItem(pk('sub'))) || {}; } catch { return {}; } })();
     const size = o.size || 100, color = o.color || '#ffffff', bg = o.bg == null ? 0.6 : o.bg;
     const hex = Math.round(bg * 255).toString(16).padStart(2, '0');
     body.innerHTML = card('Subtitles', 'Look of captions in the player.',
@@ -1618,7 +1675,7 @@ async function viewSettings() {
       + row2('Background opacity', 'Caption background darkness.', `<div class="flex"><input type="range" id="sb" min="0" max="1" step="0.05" value="${bg}"><b id="sbv">${Math.round(bg * 100)}%</b></div>`));
     const upd = () => {
       const n = { size: +$('#ss').value, color: $('#sc').value, bg: +$('#sb').value };
-      try { localStorage.setItem('hikari:sub', JSON.stringify(n)); } catch {}
+      try { localStorage.setItem(pk('sub'), JSON.stringify(n)); } catch {}
       try { applySub(); } catch {}
       const h = Math.round(n.bg * 255).toString(16).padStart(2, '0');
       const ln = $('#subprevline'); if (ln) { ln.style.fontSize = n.size + '%'; ln.style.color = n.color; ln.style.background = '#000000' + h; }
@@ -1661,8 +1718,23 @@ async function viewSettings() {
 }
 
 const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: viewSettings };
-const go = guard(async (t) => { window.__homeGen = (window.__homeGen || 0) + 1; try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { clearInterval(window.__heroT); } catch {} window.__heroT = null; try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
+// ---------- home DOM stash: leaving home parks the live DOM; coming back
+// restores it instantly instead of reloading every catalogue ----------
+let homeAlive = null;
+const homeKey = () => 'home:' + selProv() + '|' + (multiOn() ? '1' : '0') + '|' + JSON.stringify((S.settings && S.settings.feedOrder) || []) + '|' + JSON.stringify((S.settings && S.settings.feedOff) || []);
+const homeSig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), !!S.csRunning, !!S.hkRunning]);
+const stashHome = () => {
+  try {
+    const v = $('#view'); if (!v || tab !== 'home' || !v.querySelector('.homebar')) return;
+    try { clearInterval(window.__heroT); } catch {} window.__heroT = null;
+    const holder = document.createElement('div');
+    holder.append(...v.childNodes);
+    homeAlive = { key: homeKey(), sig: homeSig(), holder, scroll: v.scrollTop || 0 };
+  } catch {}
+};
+const go = guard(async (t) => { if (tab === 'home' && t !== 'home') stashHome(); window.__homeGen = (window.__homeGen || 0) + 1; try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { clearInterval(window.__heroT); } catch {} window.__heroT = null; try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => go(b.dataset.tab));
+try { const av = document.getElementById('avatar'); if (av) av.onclick = () => openProfDialog(); paintAvatar(); } catch {}
 go('home');
 // Notify once per launch when a newer build exists (unless the user opted out).
 if (!window.__updChecked) { window.__updChecked = true; setTimeout(async () => { try { if ((S.settings || {}).autoUpdate === false) return; const r = await api('update:check'); if (r && r.update) toast(`Update ${r.latest} available — see Settings › General`); } catch {} }, 9000); }

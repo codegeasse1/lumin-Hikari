@@ -438,6 +438,18 @@ const handlers = {
   'nuvio:add': nuvio.addRepo, 'nuvio:install': nuvio.install, 'nuvio:uninstall': nuvio.uninstall, 'nuvio:streams': nuvio.streams, 'nuvio:settings:get': nuvio.getSettings, 'nuvio:settings:set': nuvio.setSettings,
   'cs3:add': cs3.addRepo, 'cs3:install': cs3.install,
   'player:headers': (url, headers) => { try { streamHeaders.set(new URL(url).origin, headers || {}); } catch {} return true; },
+  // Fast liveness probe for the parallel server race: HEAD, else GET bytes 0-1.
+  'player:probe': async (url, headers) => {
+    const t0 = Date.now();
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 9000);
+    try {
+      let r = await fetch(url, { method: 'HEAD', headers: headers || {}, redirect: 'follow', signal: ctl.signal }).catch(() => null);
+      if (!r || !r.ok) r = await fetch(url, { headers: { ...(headers || {}), Range: 'bytes=0-1' }, redirect: 'follow', signal: ctl.signal });
+      if (!r || !(r.ok || r.status === 206)) throw new Error('HTTP ' + (r && r.status));
+      try { await r.arrayBuffer().catch(() => null); } catch {}
+      return { ok: true, ms: Date.now() - t0 };
+    } finally { clearTimeout(to); }
+  },
   'open:external': (u) => shell.openExternal(u),
   'cache:get': (k) => catGet(k),
 };

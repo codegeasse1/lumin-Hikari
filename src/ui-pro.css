@@ -18,7 +18,8 @@ h2{font-size:19px;font-weight:700;letter-spacing:-.02em;margin:30px 0 14px}
 #nav button.on{color:#fff;background:linear-gradient(135deg,#7c5cff3a,#22d3ee20);box-shadow:inset 0 0 0 1px #7c5cff59,0 12px 30px -12px #7c5cffaa}
 #nav button.on:before{content:"";position:absolute;left:-12px;top:24%;bottom:24%;width:3px;border-radius:0 4px 4px 0;background:linear-gradient(var(--acc),var(--acc2))}
 .navfoot{margin-top:auto;display:flex;justify-content:center;-webkit-app-region:no-drag}
-.avatar{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,var(--acc),var(--acc2));display:grid;place-items:center;font-weight:800;box-shadow:0 8px 24px -8px #7c5cff}
+.avatar{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,var(--acc),var(--acc2));display:grid;place-items:center;font-weight:800;box-shadow:0 8px 24px -8px #7c5cff;cursor:pointer;user-select:none}
+.avatar:hover{filter:brightness(1.15)}
 #view{padding:var(--vpt) var(--vpx) var(--vpb)}
 
 /* ---- buttons, inputs, surfaces ---- */
@@ -194,15 +195,15 @@ h2{font-size:19px;font-weight:700;letter-spacing:-.02em;margin:30px 0 14px}
 .htag{display:flex;gap:10px;align-items:center;margin-top:10px;color:#d9dcec;font-size:14px;font-weight:600}
 
 /* ============ 1.6.11 — home hero carousel, rows, cards, CW, servers, player, settings ============ */
-/* Hero carousel */
-.hfeat{position:relative;height:clamp(380px,58vh,560px);border-radius:28px;overflow:hidden;margin:8px 0 20px;border:1px solid #ffffff14;box-shadow:0 36px 90px -36px #000}
+/* Hero — full-bleed banner (no card/box), edge to edge like the reference */
+.hfeat{position:relative;height:clamp(460px,68vh,660px);overflow:hidden;margin:calc(var(--vpt) * -1) calc(var(--vpx) * -1) 24px;border:0;border-radius:0;box-shadow:none}
 .hbg{position:absolute;inset:0;background:center/cover no-repeat;transition:opacity .5s}
-.hshade{position:absolute;inset:0;background:linear-gradient(90deg,#06070bf2 4%,#06070b99 42%,#0000 82%),linear-gradient(0deg,#06070bf2 0%,#0000 55%)}
-.hbody{position:absolute;left:0;bottom:0;right:0;padding:36px 42px;max-width:640px;z-index:1}
+.hshade{position:absolute;inset:0;background:linear-gradient(90deg,#06070bf5 2%,#06070bd9 30%,#06070b66 55%,#0000 85%),linear-gradient(0deg,#06070b 0%,#0000 32%),linear-gradient(180deg,#06070b40 0%,#0000 22%)}
+.hbody{position:absolute;left:var(--vpx);bottom:0;right:var(--vpx);padding:0 0 58px;max-width:720px;z-index:1}
 .hpills{display:flex;gap:8px;margin-bottom:10px}
 .hp{font-size:11px;font-weight:800;letter-spacing:.1em;padding:5px 12px;border-radius:8px}
 .hp.type{background:#ffffff1c;border:1px solid #ffffff30;color:#fff;backdrop-filter:blur(8px)}
-.hbody h1{font-size:clamp(38px,4.6vw,68px);line-height:.98;font-weight:800;letter-spacing:-.02em;text-transform:uppercase;margin:0 0 10px;text-shadow:0 6px 40px #000}
+.hbody h1{font-size:clamp(46px,5.4vw,88px);line-height:.96;font-weight:900;letter-spacing:.005em;text-transform:uppercase;margin:0 0 10px;text-shadow:0 6px 40px #000}
 .hgenres{font-size:16px;font-weight:600;color:#e5e8f4;margin-bottom:8px;text-shadow:0 2px 14px #000}
 .hrates{display:flex;gap:14px;margin-bottom:10px}
 .rt{font-size:15px;font-weight:800}
@@ -216,11 +217,11 @@ h2{font-size:19px;font-weight:700;letter-spacing:-.02em;margin:30px 0 14px}
 .hmore:hover{background:#7c5cff}
 .hadd{width:48px;height:48px;border-radius:50%;background:#fff;border:0;color:#0a0b10;font-size:24px;line-height:1;cursor:pointer;font-weight:800}
 .hadd:hover{transform:translateX(2px)}
-.hstar{position:absolute;right:42px;bottom:36px;max-width:300px;text-align:right;font-size:13px;font-weight:600;color:#d5d9ea;text-shadow:0 2px 12px #000;z-index:1}
-.hdots{position:absolute;bottom:26px;left:50%;transform:translateX(-50%);display:flex;gap:7px;z-index:2}
+.hstar{position:absolute;right:var(--vpx);bottom:58px;max-width:300px;text-align:right;font-size:13px;font-weight:600;color:#d5d9ea;text-shadow:0 2px 12px #000;z-index:1}
+.hdots{position:absolute;bottom:28px;left:50%;transform:translateX(-50%);display:flex;gap:7px;z-index:2}
 .hdots button{width:8px;height:8px;border-radius:50%;border:0;background:#ffffff45;cursor:pointer;padding:0}
 .hdots button.on{background:#fff;box-shadow:0 0 10px #fff}
-.hnav{position:absolute;bottom:16px;right:22px;display:flex;gap:8px;z-index:2}
+.hnav{position:absolute;bottom:20px;right:var(--vpx);display:flex;gap:8px;z-index:2}
 .hnav button{width:36px;height:36px;border-radius:50%;background:#0009;border:1px solid #ffffff33;color:#fff;cursor:pointer;font-size:16px}
 .hnav button:hover{background:#fff;color:#000}
 /* Row headers */
@@ -273,6 +274,7 @@ h2{font-size:19px;font-weight:700;letter-spacing:-.02em;margin:30px 0 14px}
 .pttl span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:38vw}
 #pshow{font-size:12px;color:#cdd2e6;font-weight:700}
 #drawer.wide{width:min(680px,94vw)}
+#drawer .schips .chip,#drawer .sfilter .chip{display:inline-flex;align-items:center;width:auto;margin-bottom:0;flex:none}
 #drawer .schips{gap:6px;margin:0 0 8px}
 #drawer .chip{padding:6px 12px;font-size:12px}
 #drawer .sfilter{margin:8px 0 4px}
