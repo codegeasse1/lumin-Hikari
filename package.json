@@ -1,6 +1,6 @@
 {
   "name": "hikari-desktop",
-  "version": "1.6.19",
+  "version": "1.6.20",
   "description": "Universal streaming desktop client: Stremio addons, Nuvio scrapers, Hikari scrapers, CloudStream repos",
   "main": "src/main.js",
   "scripts": {

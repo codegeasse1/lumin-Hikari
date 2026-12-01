@@ -3,7 +3,7 @@ const $$ = (s) => [...document.querySelectorAll(s)], pl = $('#player'); let AUTO
 const cfg = () => S.settings || {}, setCfg = async (o) => { S.settings = await api('settings:set', o); };
 const visEps = () => $$('.eps button').filter(b => b.style.display !== 'none');
 document.addEventListener('click', (e) => { const b = e.target.closest('.eps button'); if (b) CUR = b; }, true);
-const _ls = loadStreams; loadStreams = async (...a) => { await _ls(...a); if (AUTO) { AUTO = false; const el = [...document.querySelectorAll('#srvlist .srow, #srvlist .stream, #streams .stream')].find(x => x.querySelector('.tag:not(.warn)')); el ? el.click() : toast('No playable stream for that episode'); } };
+const _ls = loadStreams; loadStreams = async (...a) => { await _ls(...a); if (AUTO) { AUTO = false; const rows = [...document.querySelectorAll('#srvlist .srow, #srvlist .stream, #streams .stream')].filter(x => x.querySelector('.tag:not(.warn)')); let el = rows[0]; try { const p = String(window.__prefProv || '').toLowerCase(); if (p) el = rows.find(x => (x.textContent || '').toLowerCase().includes(p)) || rows[0]; } catch {} el ? el.click() : toast('No playable stream for that episode'); } };
 const nextEp = () => { const l = visEps(), n = l[l.indexOf(CUR) + 1]; if (!n) return toast('No next episode'); AUTO = true; n.click(); };
 vid.addEventListener('ended', () => { if (visEps().length) nextEp(); });
 

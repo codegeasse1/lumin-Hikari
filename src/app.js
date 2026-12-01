@@ -680,6 +680,29 @@ const engineOf = (s) => s.engine || (/hikari/i.test(s.source || '') ? 'hikari' :
 const epNumOf = (e, i) => { const m = String((e && e.title) || '').match(/S\d+\s*E(\d+)/i) || String((e && e.id) || '').match(/:(\d+):[^:]*$/); const n = m ? +m[1] : NaN; return Number.isFinite(n) && n > 0 ? n : (i + 1); };
 // Display name for a server row: provider name only, never the backend that fetched it.
 const srcOf = (s) => String((s && s.source) || '').replace(/^(hikari|cloudstream|nuvio|stremio)\s*[·|\-–—:]\s*/i, '').trim() || 'Other';
+// Preferred-provider rule: a tap plays first; auto-play tries "my provider" first.
+// "My provider" = the extension the title came from / is playing from (e.g.
+// anime4i for Renegade Immortal). A stored pref wins only if it actually serves
+// this title — otherwise the title's own origin provider is used.
+const originPref = (meta) => {
+  try {
+    const s = String((meta && meta.src) || '');
+    if (s.startsWith('cs:')) return s.slice(3);
+    if (s.startsWith('hk:')) return s.slice(3);
+    if (s.startsWith('tmdb:')) return 'Nuvio';
+    if (s && s !== 'tmdb:rec') return s;
+  } catch {}
+  return null;
+};
+window.__prefProv = window.__prefProv || null;
+const effPref = (servers, meta) => {
+  try {
+    const names = new Set((servers || []).map(s => String(srcOf(s)).toLowerCase()));
+    const cur = String(window.__prefProv || '').toLowerCase();
+    if (cur && names.has(cur)) return window.__prefProv;
+  } catch {}
+  return originPref(meta);
+};
 
 async function openDetail(m) {
   try { $('#modal').hidden = true; } catch {}
@@ -984,7 +1007,7 @@ async function collectServers(meta, id, onOne, ep, gen) {
 // Shared server browser: engine chips + source chips + search/quality + grouped rows.
 // Used by both the full-window servers page and the in-player servers drawer.
 const srvState = () => ({ eng: 'all', src: 'all', qual: 'all', text: '' });
-const srvGroups = (servers) => { const g = {}; for (const s of servers) { const k = srcOf(s); (g[k] = g[k] || []).push(s); } return Object.keys(g).sort((a, b) => g[b].length - g[a].length).map(k => ({ name: k, rows: g[k] })); };
+const srvGroups = (servers, pref) => { const g = {}; for (const s of servers) { const k = srcOf(s); (g[k] = g[k] || []).push(s); } const pl = String(pref || '').toLowerCase(); return Object.keys(g).sort((a, b) => (((String(b).toLowerCase() === pl) ? 1 : 0) - ((String(a).toLowerCase() === pl) ? 1 : 0)) || (g[b].length - g[a].length)).map(k => ({ name: k, rows: g[k] })); };
 const srvOk = (s, f) => (f.eng === 'all' || engineOf(s) === f.eng) && (f.src === 'all' || srcOf(s) === f.src) && (f.qual === 'all' || qOf(s) === f.qual) && (!f.text || `${s.source || ''} ${s.title || ''} ${s.name || ''}`.toLowerCase().includes(f.text));
 function srvChipsHtml(servers, f, pfx) {
   const engOrder = ENGS.map(e => e[0]);
@@ -1035,7 +1058,7 @@ async function openServers(meta, eps, epIdx) {
     <div id="srvlist"><div class="empty">Asking every source…</div></div></div></div>`;
   $('#srvback').onclick = () => openDetail({ id: meta.__mid || meta.id, type: meta.type, name: meta.name, poster: meta.poster, base: meta.base, src: meta.src });
   const render = () => {
-    const groups = srvGroups(servers);
+    const groups = srvGroups(servers, effPref(servers, meta));
     const sc = $('#srvcount'); if (sc) sc.textContent = `${servers.length} servers from ${groups.length} sources`;
     $('#srvchips').innerHTML = srvChipsHtml(servers, f, 'srv');
     srvBindChips($('#srvchips'), servers, f, render, 'srv');
@@ -1278,59 +1301,89 @@ function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
     } catch (e) { reject(e); }
   });
 }
-// Play from a server list: preferred index first, then fast fallback.
-// genOpt == null starts a new generation (direct user pick); stall/skip passes the current one through.
+// Play from a server list.
+// A tap (genOpt == null: servers-page row, drawer pick) plays THAT server FIRST —
+// immediately, no probe wait, no speed re-sort ahead of it. Only if it dies do the
+// rest race: your provider's servers first, then fastest-first.
+// Auto-play (genOpt set: episode race/switch, stall skip) probes everything and
+// plays your provider first (fastest inside), then fastest of the rest.
 async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos) {
   if (!list || !list.length) return toast('No streams found.');
-  const gen = (genOpt == null) ? ++window.__playGen : genOpt;
+  const userPick = genOpt == null; // direct tap — this exact server first
+  const keepPref = (!userPick && window.__playerCtx && window.__playerCtx.pref) || window.__prefProv || null;
+  const gen = userPick ? ++window.__playGen : genOpt;
   window.__playedOnce = false; // new playback: splash allowed again until first frame
   const bg = (meta && (meta.backdrop || meta.poster)) || '';
-  const ctx = window.__playerCtx = { servers: [...list], tried: list.map(() => false), sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0, playing: null, collecting: !!(window.__playerCtx && window.__playerCtx.collecting), gen };
+  const pref = keepPref || originPref(meta);
+  const ctx = window.__playerCtx = { servers: [...list], tried: list.map(() => false), sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0, playing: null, collecting: !!(window.__playerCtx && window.__playerCtx.collecting), gen, pref };
   stallTouch();
-  const order = [idx || 0, ...list.map((_, i) => i).filter(i => i !== (idx || 0))];
-  // Phase 1 — probe up to ~14 servers at once; the fastest live one plays first.
-  // Torrents/externals can't be probed: they keep top priority and play directly.
-  ploadShow(bg, title, `Probing ${order.length} servers…`);
   const hdrOf = (s) => s.headers || (s.behaviorHints && s.behaviorHints.proxyHeaders && s.behaviorHints.proxyHeaders.request);
   const scored = new Map();
-  const jobs = order.map((i) => (async () => {
+  const probe = (i) => (async () => {
     const s = list[i];
     if (s.externalUrl || (s.infoHash && !s.url)) { scored.set(i, -1); return; }
     if (!s.url || gen !== window.__playGen) return;
     try { const r = await api('player:probe', s.url, hdrOf(s)); if (gen === window.__playGen) scored.set(i, (r && r.ms) || 99999); }
     catch { if (gen === window.__playGen) scored.set(i, 1e12); } // dead — tried last, short fuse
-  })());
-  // Don't let the slowest probe gate playback: rank after 4s, stragglers go last.
-  await Promise.race([Promise.allSettled(jobs), new Promise(r => setTimeout(r, 4000))]);
-  if (gen !== window.__playGen) return;
+  })();
   const rankMs = (i) => scored.has(i) ? scored.get(i) : 5e11;
-  const ranked = [...order].sort((a, b) => rankMs(a) - rankMs(b));
-  // Phase 2 — play in speed order with a short fuse each; same path covers the
-  // picked-server fallback (everything else is retried fastest-first).
-  let played = false, lastErr = null, n = 0;
+  const inPref = (i) => { try { return !!(pref && srcOf(list[i]).toLowerCase() === String(pref).toLowerCase()); } catch { return false; } };
+  const byPrefSpeed = (a, b) => (((inPref(b) ? 1 : 0) - (inPref(a) ? 1 : 0)) || (rankMs(a) - rankMs(b)));
+  const win = (s) => {
+    ctx.playing = s;
+    const pi = ctx.servers.indexOf(s); if (pi >= 0) ctx.sidx = pi;
+    try { const nm = srcOf(s); if (nm && nm !== 'Other') { window.__prefProv = nm; ctx.pref = nm; } } catch {}
+    $('#ptitle').textContent = title || '';
+    try { const sh = $('#pshow'); const show = meta && meta.name && meta.name !== title ? meta.name : ''; if (sh) { sh.textContent = show; sh.style.display = show ? '' : 'none'; } } catch {}
+    const spb = $('#pspeedbtn'); if (spb) spb.textContent = (Math.round(vid.playbackRate * 100) / 100) + 'x';
+    try { applyFit((S.settings && S.settings.videoFit) || 'Fit'); } catch {}
+    refreshPlayerDrawer(); stallTouch();
+    // Keep loading the rest in the background so switching is instant.
+    if (meta && eps && eps.length) {
+      const curEp = eps[epIdx || 0];
+      const wantEp = epIdx || 0;
+      const keep = (live) => { try { const c2 = window.__playerCtx; if (c2 && c2.gen === gen && c2.meta === meta && c2.epIdx === wantEp) { mergeServers(c2, live); refreshPlayerDrawer(); } } catch {} };
+      collectServers(meta, curEp && curEp.id, keep, curEp, gen).then(keep).catch(() => {});
+    }
+  };
+  let lastErr = null;
+  if (userPick) {
+    const p = idx || 0, ps = list[p];
+    ploadShow(bg, title, `Trying ${srcOf(ps) || 'server'}…`);
+    ctx.tried[p] = true;
+    try {
+      await tryPlayOnce(ps, title, bg, gen, startPos || 0, 10000);
+      if (gen !== window.__playGen) return;
+      win(ps); return;
+    } catch (e) { if (e && e.message === 'superseded') return; lastErr = e; }
+    // The tap died — the rest race below: your provider first, then fastest.
+  } else {
+    ploadShow(bg, title, `Probing ${list.length} servers…`);
+  }
+  // Fallback race — everything the tap didn't already try, your provider first.
+  const rest = userPick ? list.map((_, i) => i).filter(i => i !== (idx || 0)) : list.map((_, i) => i);
+  if (!rest.length) {
+    if (gen !== window.__playGen) return;
+    const cc0 = window.__playerCtx;
+    if (cc0 && cc0.gen === gen && cc0.collecting) { ploadShow(bg, title, 'Trying more sources…'); return; }
+    ploadShow(bg, title, 'Every server failed for this episode. Try another episode.');
+    toast((lastErr && lastErr.message) || 'Every server failed for this episode.');
+    return;
+  }
+  // Don't let the slowest probe gate playback: rank after 4s, stragglers go last.
+  await Promise.race([Promise.allSettled(rest.map(probe)), new Promise(r => setTimeout(r, 4000))]);
+  if (gen !== window.__playGen) return;
+  const ranked = [...rest].sort(byPrefSpeed);
+  let n = userPick ? 1 : 0;
   for (const i of ranked) {
     const s = list[i];
     if (gen !== window.__playGen) return;
     ctx.tried[i] = true; n++;
-    if (n > 1) { toast(`Server ${n}/${ranked.length}…`); ploadShow(bg, title, `Server ${n}/${ranked.length}…`); }
+    toast(`Server ${n}/${list.length}…`); ploadShow(bg, title, `Server ${n}/${list.length}…`);
     try {
-      await tryPlayOnce(s, title, bg, gen, n === 1 ? (startPos || 0) : 0, 10000);
+      await tryPlayOnce(s, title, bg, gen, (!userPick && n === 1) ? (startPos || 0) : 0, 10000);
       if (gen !== window.__playGen) return;
-      ctx.playing = s;
-      const pi = ctx.servers.indexOf(s); if (pi >= 0) ctx.sidx = pi;
-      $('#ptitle').textContent = title || '';
-      try { const sh = $('#pshow'); const show = meta && meta.name && meta.name !== title ? meta.name : ''; if (sh) { sh.textContent = show; sh.style.display = show ? '' : 'none'; } } catch {}
-      const spb = $('#pspeedbtn'); if (spb) spb.textContent = (Math.round(vid.playbackRate * 100) / 100) + 'x';
-      try { applyFit((S.settings && S.settings.videoFit) || 'Fit'); } catch {}
-      refreshPlayerDrawer(); stallTouch();
-      // Keep loading the rest in the background so switching is instant.
-      if (meta && eps && eps.length) {
-        const curEp = eps[epIdx || 0];
-        const wantEp = epIdx || 0;
-        const keep = (live) => { try { const c2 = window.__playerCtx; if (c2 && c2.gen === gen && c2.meta === meta && c2.epIdx === wantEp) { mergeServers(c2, live); refreshPlayerDrawer(); } } catch {} };
-        collectServers(meta, curEp && curEp.id, keep, curEp, gen).then(keep).catch(() => {});
-      }
-      return;
+      win(s); return;
     } catch (e) { if (e && e.message === 'superseded') return; lastErr = e; }
   }
   if (gen !== window.__playGen) return;
@@ -1398,7 +1451,7 @@ window.openPlayerServers = () => {
   const f = srvState();
   const playingSrc = (c.servers[c.sidx] && srcOf(c.servers[c.sidx])) || '';
   const draw = () => {
-    const groups = srvGroups(c.servers);
+    const groups = srvGroups(c.servers, effPref(c.servers, c.meta));
     dr.innerHTML = `<div class="drhead"><div><h3>Servers</h3><small>${c.servers.length} available · playing ${esc(playingSrc)}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
       + `<div class="drchips">${srvChipsHtml(c.servers, f, 'dr')}</div>`
       + `<div class="drlist">` + (groups.map(g => ({ g: g.name, rows: g.rows.filter(s => srvOk(s, f)) })).filter(x => x.rows.length).map(({ g, rows }) =>
@@ -1473,7 +1526,7 @@ async function playEpisode(i) {
   window.__playedOnce = false; // new episode: splash allowed again until first frame
   const ep = c0.eps[i];
   const title = ep.title || c0.meta.name;
-  const ctx = window.__playerCtx = { servers: [], tried: [], sidx: 0, title, meta: c0.meta, eps: c0.eps, epIdx: i, playing: null, collecting: true, gen };
+  const ctx = window.__playerCtx = { servers: [], tried: [], sidx: 0, title, meta: c0.meta, eps: c0.eps, epIdx: i, playing: null, collecting: true, gen, pref: ((c0.playing && srcOf(c0.playing)) || c0.pref || window.__prefProv || originPref(c0.meta)) };
   stallTouch();
   ploadShow(c0.meta.backdrop || c0.meta.poster, title, 'Asking every source…');
   try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {}
@@ -1609,10 +1662,20 @@ const syncAudBtn = () => {
   const pop = $('#paudpop');
   if (pop && !pop.hidden) {
     const cur = hlsA.length ? hls.audioTrack : natA.findIndex(t => t.enabled);
-    const rows = hlsA.length ? hlsA.map((t, i) => ({ label: t.name || t.lang || ('Audio ' + (i + 1)), i })) : natA.map((t, i) => ({ label: t.label || t.language || t.id || ('Audio ' + (i + 1)), i }));
-    pop.innerHTML = `<div class="pphead">AUDIO</div>` + (rows.length > 1 ? rows.map(o => `<button class="${o.i === cur ? 'on' : ''}" data-au="${o.i}">${esc(o.label)}${o.i === cur ? ' ✓' : ''}</button>`).join('') : '<div class="empty">Only one audio track on this stream.</div>');
+    let rows = hlsA.length ? hlsA.map((t, i) => ({ label: t.name || t.lang || ('Audio ' + (i + 1)), i })) : natA.map((t, i) => ({ label: t.label || t.language || t.id || ('Audio ' + (i + 1)), i }));
+    if (!rows.length) {
+      // Single-track / opaque stream: the playing video's own audio is still a real entry.
+      let nm = '';
+      try { nm = (window.__playerCtx && window.__playerCtx.playing && srcOf(window.__playerCtx.playing)) || ''; } catch {}
+      rows = [{ label: 'Default audio' + (nm ? ' · ' + nm : ''), i: -1, def: true }];
+    }
+    pop.innerHTML = `<div class="pphead">AUDIO</div>` + rows.map(o => {
+      const on = o.def ? true : o.i === cur;
+      return `<button class="${on ? 'on' : ''}" data-au="${o.i}">${esc(o.label)}${on ? ' ✓' : ''}</button>`;
+    }).join('');
     pop.querySelectorAll('[data-au]').forEach(x => x.onclick = () => {
       const i = +x.dataset.au;
+      if (i < 0) { toast('Already playing this audio'); return; }
       try { if (hlsA.length) hls.audioTrack = i; else natA.forEach((t, j) => t.enabled = j === i); } catch (e) { toast(e.message); }
       syncAudBtn();
     });

@@ -449,80 +449,130 @@ const handlers = {
   // Internet subtitles (free keyless source: subf2m) + stream liveness probe.
   'subs:search': async ({ q, season, ep, lang }) => {
     const cheerio = require('cheerio');
-    const get = async (u) => { const r = await fetch(u, { headers: { 'User-Agent': UA } }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); };
+    const get = async (u, ms) => { const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), ms || 12000); try { const r = await fetch(u, { headers: { 'User-Agent': UA }, signal: ctl.signal }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); } finally { clearTimeout(to); } };
     const query = String(q || '').trim(); if (!query) return [];
     const wantLang = String(lang || 'english').toLowerCase();
-    const seTag = season ? ('s' + String(season).padStart(2, '0') + 'e' + String(ep == null ? '' : ep).padStart(2, '0')) : '';
-    const html = await get('https://subf2m.co/subtitles/searchbytitle?query=' + encodeURIComponent(query));
-    let $ = cheerio.load(html);
-    const titles = [];
-    $('.search-result ul li .title a[href^="/subtitles/"]').each((_, a) => { const t = $(a).text().trim(), h = $(a).attr('href'); if (t && h && titles.length < 3 && !titles.some(x => x.href === h)) titles.push({ title: t, href: h }); });
-    if (!titles.length) return [];
+    const LANGCODES = { english: ['en', 'eng'], hindi: ['hi', 'hin'], spanish: ['es', 'spa', 'es-419'], french: ['fr', 'fra', 'fre'], german: ['de', 'deu', 'ger'], portuguese: ['pt', 'por', 'pt-br'], arabic: ['ar', 'ara'], italian: ['it', 'ita'], dutch: ['nl', 'nld', 'dut'], russian: ['ru', 'rus'], turkish: ['tr', 'tur'], indonesian: ['id', 'ind'] };
+    const codes = LANGCODES[wantLang] || [wantLang.slice(0, 2)];
+    const langOk = (code, name) => { const c = String(code || '').toLowerCase(), n = String(name || '').toLowerCase(); if (wantLang === 'all') return true; if (c && codes.some(k => c === k || c.startsWith(k) || k.startsWith(c))) return true; return !!(n && (n.includes(wantLang) || wantLang.includes(n))); };
+    const epOk = (rel) => { if (!(season && ep != null)) return true; const t = String(rel || ''); return new RegExp(`s0*${season}\\s*e0*${ep}\\b|^e0*${ep}\\b|ep(?:isode)?\\s*0*${ep}\\b`, 'i').test(t) || /complete|season|batch/i.test(t); };
     const out = [];
-    for (const t of titles) {
-      try {
-        $ = cheerio.load(await get('https://subf2m.co' + t.href));
-        $('ul.sublist li.item').each((_, li) => {
-          const langName = $(li).find('.topright .language').first().text().trim().toLowerCase();
-          if (wantLang !== 'all' && langName && !langName.includes(wantLang) && !wantLang.includes(langName)) return;
-          const rel = $(li).find('.vertical-middle').text().replace(/\s+/g, ' ').trim().slice(0, 160);
-          const a = $(li).find('a.download[href]').first();
-          if (!a.length) return;
-          const url = 'https://subf2m.co' + a.attr('href');
-          if (season && ep != null && !new RegExp(`s0*${season}\\s*e0*${ep}\\b|^e0*${ep}\\b|ep(?:isode)?\\s*0*${ep}\\b`, 'i').test(rel) && !/complete|season|batch/i.test(rel)) return;
-          if (out.length < 40) out.push({ label: `${langName || 'sub'} · ${rel || t.title}`.slice(0, 140), lang: langName, release: rel, url });
-        });
-      } catch {}
-      if (out.length >= 40) break;
-    }
+    const push = (o) => { if (out.length < 40 && o && o.url && !out.some(x => x.url === o.url)) out.push(o); };
+    // Source 1: subf2m (archive downloads).
+    try {
+      const html = await get('https://subf2m.co/subtitles/searchbytitle?query=' + encodeURIComponent(query));
+      let $ = cheerio.load(html);
+      const titles = [];
+      $('.search-result ul li .title a[href^="/subtitles/"]').each((_, a) => { const t = $(a).text().trim(), h = $(a).attr('href'); if (t && h && titles.length < 3 && !titles.some(x => x.href === h)) titles.push({ title: t, href: h }); });
+      for (const t of titles) {
+        try {
+          $ = cheerio.load(await get('https://subf2m.co' + t.href));
+          $('ul.sublist li.item').each((_, li) => {
+            const langName = $(li).find('.topright .language').first().text().trim().toLowerCase();
+            if (!langOk('', langName)) return;
+            const rel = $(li).find('.vertical-middle').text().replace(/\s+/g, ' ').trim().slice(0, 160);
+            const a = $(li).find('a.download[href]').first();
+            if (!a.length) return;
+            const url = 'https://subf2m.co' + a.attr('href');
+            if (!epOk(rel)) return;
+            push({ label: `${langName || 'sub'} · ${rel || t.title}`.slice(0, 140), lang: langName, release: rel, url });
+          });
+        } catch {}
+        if (out.length >= 40) break;
+      }
+    } catch {}
+    // Source 2: subtitlecat — direct per-language .srt links, no archive needed.
+    try {
+      const html = await get('https://subtitlecat.com/index.php?search=' + encodeURIComponent(query));
+      const $ = cheerio.load(html);
+      const pages = [];
+      $('table.sub-table a[href^="subs/"]').each((_, a) => { const h = $(a).attr('href'), t = $(a).text().trim(); if (h && t && pages.length < 6 && !pages.some(x => x.href === h)) pages.push({ href: h.startsWith('http') ? h : 'https://subtitlecat.com/' + h, title: t }); });
+      const cands = pages.filter(p => epOk(p.title)).slice(0, 4);
+      for (const p of (cands.length ? cands : pages.slice(0, 2))) {
+        try {
+          const $d = cheerio.load(await get(p.href));
+          $d('.sub-single').each((_, el) => {
+            const spans = $d(el).find('span');
+            const nm = (spans.eq(1).text() || '').trim();
+            const code = (($d(el).find('img.flag').attr('alt') || '').trim());
+            const dl = $d(el).find('a[id^="download_"][href$=".srt"]').first();
+            if (!dl.length) return;
+            if (!langOk(code, nm)) return;
+            const href = dl.attr('href');
+            const abs = href.startsWith('http') ? href : 'https://subtitlecat.com' + href;
+            push({ label: `${(nm || code || 'sub').toLowerCase()} · ${p.title}`.slice(0, 140), lang: (nm || code).toLowerCase(), release: p.title, url: abs });
+          });
+        } catch {}
+        if (out.length >= 40) break;
+      }
+    } catch {}
     return out;
   },
   'subs:get': async (url) => {
     const zlib = require('zlib');
     const getBuf = async (u) => { const r = await fetch(u, { headers: { 'User-Agent': UA }, redirect: 'follow' }); if (!r.ok) throw new Error('HTTP ' + r.status); const ct = (r.headers.get('content-type') || '').toLowerCase(); return { ct, buf: Buffer.from(await r.arrayBuffer()) }; };
-    let { ct, buf } = await getBuf(url);
-    if (!/zip|octet|download/i.test(ct) && buf.slice(0, 2).toString() !== 'PK') {
-      // landing page — find the real zip link
-      const html = buf.toString('utf8');
-      const m = html.match(/href="([^"]+\.zip[^"]*)"/i) || html.match(/href="(\/subtitles\/[^"]*\/download)"/i);
-      if (!m) throw new Error('No subtitle file found');
-      const u2 = m[1].startsWith('http') ? m[1] : 'https://subf2m.co' + m[1];
-      ({ ct, buf } = await getBuf(u2));
-    }
-    const view = (o) => buf.readUInt32LE(o);
-    let eocd = -1;
-    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i--) if (view(i) === 0x06054b50) { eocd = i; break; }
-    if (eocd < 0) throw new Error('Not a subtitle archive');
-    const count = buf.readUInt16LE(eocd + 10); let p = view(eocd + 16); const files = [];
-    for (let k = 0; k < count; k++) {
-      if (view(p) !== 0x02014b50) break;
-      const flag = buf.readUInt16LE(p + 8), method = buf.readUInt16LE(p + 10), csize = view(p + 24);
-      const nlen = buf.readUInt16LE(p + 28), elen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
-      const name = buf.toString('utf8', p + 46, p + 46 + nlen);
-      if (!(flag & 1)) files.push({ name, method, csize, lho: view(p + 42) });
-      p += 46 + nlen + elen + clen;
-    }
-    const pick = files.find(f => /\.srt$/i.test(f.name)) || files.find(f => /\.(srt|ass|ssa|vtt|sub)$/i.test(f.name)) || files[0];
-    if (!pick) throw new Error('Archive has no subtitles');
-    const lp = pick.lho; if (view(lp) !== 0x04034b50) throw new Error('Bad archive data');
-    const dd = buf.slice(lp + 30 + buf.readUInt16LE(lp + 26) + buf.readUInt16LE(lp + 28), lp + 30 + buf.readUInt16LE(lp + 26) + buf.readUInt16LE(lp + 28) + pick.csize);
-    let text = (pick.method === 8 ? zlib.inflateRawSync(dd) : dd).toString('utf8').replace(/^\uFEFF/, '');
-    let vtt;
-    if (/\[Script Info\]|Dialogue:/.test(text.slice(0, 2000))) {
-      // light ASS → VTT: keep dialogue lines, strip override tags
-      const lines = ['WEBVTT', ''];
-      const t2s = (t) => { const m = String(t).trim().match(/(?:(\d+):)?(\d{1,2}):(\d{2})[.:](\d{2})/); if (!m) return null; return (+(m[1] || 0)) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4]) / 100; };
-      const f2 = (s) => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, ss = Math.floor(s) % 60, ms = Math.floor((s % 1) * 1000); return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(ms).padStart(3, '0')}`; };
-      for (const ln of text.split('\n')) {
-        if (!ln.startsWith('Dialogue:')) continue;
-        const parts = ln.split(','); if (parts.length < 10) continue;
-        const a = t2s(parts[1]), b = t2s(parts[2]); if (a == null || b == null) continue;
-        const tx = parts.slice(9).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/g, ' ').trim();
-        if (tx) lines.push(`${f2(a)} --> ${f2(b)}`, tx, '');
+    const assToVttText = (text) => {
+      text = String(text || '').replace(/^\uFEFF/, '');
+      if (/\[Script Info\]|Dialogue:/.test(text.slice(0, 2000))) {
+        // light ASS → VTT: keep dialogue lines, strip override tags
+        const lines = ['WEBVTT', ''];
+        const t2s = (t) => { const m = String(t).trim().match(/(?:(\d+):)?(\d{1,2}):(\d{2})[.:](\d{2})/); if (!m) return null; return (+(m[1] || 0)) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4]) / 100; };
+        const f2 = (s) => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, ss = Math.floor(s) % 60, ms = Math.floor((s % 1) * 1000); return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(ms).padStart(3, '0')}`; };
+        for (const ln of text.split('\n')) {
+          if (!ln.startsWith('Dialogue:')) continue;
+          const parts = ln.split(','); if (parts.length < 10) continue;
+          const a = t2s(parts[1]), b = t2s(parts[2]); if (a == null || b == null) continue;
+          const tx = parts.slice(9).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/g, ' ').trim();
+          if (tx) lines.push(`${f2(a)} --> ${f2(b)}`, tx, '');
+        }
+        return lines.join('\n');
       }
-      vtt = lines.join('\n');
-    } else vtt = 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d+:\d+:\d+),(\d+)/g, '$1.$2');
-    return { label: pick.name.replace(/\.[^.]+$/, '').slice(0, 80), vtt };
+      return 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d+:\d+:\d+),(\d+)/g, '$1.$2');
+    };
+    const baseOf = (u) => { try { return decodeURIComponent(String(u).split('/').pop().split('?')[0]).replace(/\.[^.]+$/, '').slice(0, 80) || 'subtitle'; } catch { return 'subtitle'; } };
+    const fromZip = (buf) => {
+      const view = (o) => buf.readUInt32LE(o);
+      let eocd = -1;
+      for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i--) if (view(i) === 0x06054b50) { eocd = i; break; }
+      if (eocd < 0) throw new Error('Not a subtitle archive');
+      const count = buf.readUInt16LE(eocd + 10); let p = view(eocd + 16); const files = [];
+      for (let k = 0; k < count; k++) {
+        if (view(p) !== 0x02014b50) break;
+        const flag = buf.readUInt16LE(p + 8), method = buf.readUInt16LE(p + 10), csize = view(p + 24);
+        const nlen = buf.readUInt16LE(p + 28), elen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
+        const name = buf.toString('utf8', p + 46, p + 46 + nlen);
+        if (!(flag & 1)) files.push({ name, method, csize, lho: view(p + 42) });
+        p += 46 + nlen + elen + clen;
+      }
+      const pick = files.find(f => /\.srt$/i.test(f.name)) || files.find(f => /\.(srt|ass|ssa|vtt|sub)$/i.test(f.name)) || files[0];
+      if (!pick) throw new Error('Archive has no subtitles');
+      const lp = pick.lho; if (view(lp) !== 0x04034b50) throw new Error('Bad archive data');
+      const dd = buf.slice(lp + 30 + buf.readUInt16LE(lp + 26) + buf.readUInt16LE(lp + 28), lp + 30 + buf.readUInt16LE(lp + 26) + buf.readUInt16LE(lp + 28) + pick.csize);
+      const text = (pick.method === 8 ? zlib.inflateRawSync(dd) : dd).toString('utf8').replace(/^\uFEFF/, '');
+      return { label: pick.name.replace(/\.[^.]+$/, '').slice(0, 80), vtt: assToVttText(text) };
+    };
+    const fromBuffer = (ct, buf, u) => {
+      const magic = buf.slice(0, 2).toString();
+      if (/zip|octet|download/i.test(ct) || magic === 'PK') return fromZip(buf);
+      const head = buf.toString('utf8', 0, 12000);
+      if (/WEBVTT|Dialogue:|\[Script Info\]|-->|\d{2}:\d{2}:\d{2}[,.]\d{2,3}/.test(head)) {
+        return { label: baseOf(u), vtt: assToVttText(buf.toString('utf8')) };
+      }
+      return null; // not a subtitle file — caller resolves landing-page links
+    };
+    let first = await getBuf(url);
+    let done = fromBuffer(first.ct, first.buf, url);
+    if (done) return done;
+    // landing page — find the real file link (.zip, subf2m download path, or direct .srt)
+    const html = first.buf.toString('utf8');
+    const m = html.match(/href="([^"]+\.zip[^"]*)"/i) || html.match(/href="(\/subtitles\/[^"]*\/download)"/i) || html.match(/href="([^"]+\.srt[^"]*)"/i);
+    if (!m) throw new Error('No subtitle file found');
+    let u2 = m[1];
+    try { u2 = new URL(u2, url).href; } catch {}
+    const second = await getBuf(u2);
+    done = fromBuffer(second.ct, second.buf, u2);
+    if (done) return done;
+    throw new Error('No subtitle file found');
   },
   'player:probe': async (url, headers) => {
     const t0 = Date.now();
