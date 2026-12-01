@@ -1,0 +1,98 @@
+/* ===== Hikari player — premium UI layer (loads after ui-pro.css) ===== */
+#player{--pg:rgba(14,16,24,.82);--pl:rgba(255,255,255,.10);--pt:cubic-bezier(.2,.8,.2,1)}
+#player #pui{background:linear-gradient(180deg,rgba(0,0,0,.74) 0,rgba(0,0,0,0) 22%,rgba(0,0,0,0) 56%,rgba(0,0,0,.88) 100%);transition:opacity .3s var(--pt)}
+
+/* Top bar (right padding clears the Windows min/max/close buttons) */
+#player #pui .ptop{padding:16px 160px 14px 20px;gap:10px;align-items:center}
+#player #pui .ptop button{height:42px;border-radius:14px;background:#ffffff14;border:1px solid var(--pl);backdrop-filter:none;padding:0 16px;font-size:13.5px;font-weight:600;letter-spacing:.01em;color:#fff;transition:background .2s,transform .2s var(--pt)}
+#player #pui .ptop button:hover{background:#ffffff2a;transform:translateY(-1px)}
+#player #pui .ptop button:active{transform:scale(.97)}
+#player #pui .ptop #pback,#player #pui .ptop #ppip{width:42px;padding:0;display:grid;place-items:center}
+#player .pttl{gap:2px}
+#player .pttl small{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:#ffffffb0}
+#player .pttl span{font-size:17px;font-weight:700;letter-spacing:-.01em;text-shadow:0 2px 14px #000a;max-width:44vw}
+
+/* Bottom dock */
+#player #pui .pbot{padding:0 24px 18px}
+#player #pui .prow{gap:4px;margin-top:8px;align-items:center}
+#player #pui .prow .sp{flex:1}
+#player #pui .prow button{background:transparent;border:0;border-radius:12px;backdrop-filter:none;color:#fff;min-width:40px;height:40px;padding:0;display:inline-grid;place-items:center;font-weight:600;transition:background .18s,transform .18s var(--pt),color .18s}
+#player #pui .prow button:hover{background:#ffffff1f}
+#player #pui .prow button:active{transform:scale(.92)}
+#player #pui .prow button svg{width:22px;height:22px;display:block;pointer-events:none}
+#player #pui .prow #pplay{width:48px;height:48px;min-width:48px;border-radius:50%;background:#fff;color:#0b0c10;margin:0 6px;box-shadow:0 6px 22px -6px #fff8}
+#player #pui .prow #pplay:hover{background:#fff;transform:scale(1.07)}
+#player #pui .prow #pplay svg{width:24px;height:24px}
+#player #pui .prow #pprev svg,#player #pui .prow #pnext svg{width:20px;height:20px}
+#player #pui .prow #ptime{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:#ffffffd0;margin:0 10px;white-space:nowrap}
+
+/* Text pills */
+#player #pui .prow #pspeedbtn,#player #pui .prow #pqualbtn,#player #pui .prow #psubbtn,#player #pui .prow #paudbtn,#player #pui .prow #pfit,#player #pui .prow #penh{height:34px;padding:0 14px;margin:0 2px;border-radius:999px;background:#ffffff14;border:1px solid var(--pl);font-size:12.5px;gap:7px;white-space:nowrap}
+#player #pui .prow #psubbtn{max-width:190px;overflow:hidden;text-overflow:ellipsis;display:inline-block;line-height:32px}
+#player #pui .prow #pspeedbtn:hover,#player #pui .prow #pqualbtn:hover,#player #pui .prow #psubbtn:hover,#player #pui .prow #paudbtn:hover,#player #pui .prow #pfit:hover,#player #pui .prow #penh:hover{background:#ffffff2c}
+#player #pui .prow #penh{display:inline-flex;align-items:center}
+#player #pui .prow #penh svg{width:16px;height:16px}
+#player #pui .prow #penh.on{background:linear-gradient(135deg,var(--acc),var(--acc2));border-color:transparent;color:#fff;box-shadow:0 6px 20px -6px var(--acc)}
+#player #pui .prow #pstats svg,#player #pui .prow #pmore svg,#player #pui .prow #pfs svg{width:20px;height:20px}
+
+/* Seek bar */
+#player #pui #seek,#player #pui #vol{-webkit-appearance:none;appearance:none;background:transparent;outline:0;cursor:pointer;margin:0;border-radius:99px}
+#player #pui #seek{display:block;width:100%;height:18px;transform-origin:center}
+#player #pui #seek::-webkit-slider-runnable-track{height:4px;border-radius:99px;transition:height .15s;background:linear-gradient(to right,var(--acc) 0,var(--acc2) var(--p,0%),#ffffff66 var(--p,0%),#ffffff66 var(--b,0%),#ffffff2e var(--b,0%))}
+#player #pui #seek:hover::-webkit-slider-runnable-track{height:7px}
+#player #pui #seek::-webkit-slider-thumb{-webkit-appearance:none;width:15px;height:15px;border-radius:50%;background:#fff;margin-top:-5.5px;box-shadow:0 2px 10px #000a;transform:scale(0);transition:transform .15s var(--pt)}
+#player #pui #seek:hover::-webkit-slider-thumb,#player #pui #seek:focus-visible::-webkit-slider-thumb,#player #pui #seek:active::-webkit-slider-thumb{transform:scale(1)}
+#player #pui #seek:hover::-webkit-slider-thumb{margin-top:-4px}
+#player #pui #vol{width:88px;height:18px;margin:0 6px}
+#player #pui #vol::-webkit-slider-runnable-track{height:4px;border-radius:99px;background:linear-gradient(to right,#fff var(--v,100%),#ffffff33 var(--v,100%))}
+#player #pui #vol::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;border-radius:50%;background:#fff;margin-top:-4.5px;box-shadow:0 1px 6px #0008}
+#seektip{position:absolute;bottom:92px;transform:translateX(-50%);padding:5px 9px;border-radius:9px;background:var(--pg);border:1px solid var(--pl);font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;pointer-events:none;opacity:0;transition:opacity .12s;z-index:4}
+#seektip.show{opacity:1}
+
+/* Popups */
+#player .ppop{right:24px;bottom:84px;min-width:240px;max-width:340px;padding:8px;border-radius:20px;background:var(--pg);border:1px solid var(--pl);backdrop-filter:blur(26px) saturate(1.3);box-shadow:0 30px 80px -20px #000,0 0 0 1px #0006;animation:ppin .18s var(--pt);transform-origin:bottom right}
+@keyframes ppin{from{opacity:0;transform:translateY(8px) scale(.97)}to{opacity:1;transform:none}}
+#player .ppop button{border-radius:12px;padding:10px 14px;font-size:13.5px;background:transparent;border:0;color:#fff}
+#player .ppop button:hover{background:#ffffff18}
+#player .ppop button.on{color:#fff;background:linear-gradient(135deg,#7c5cff33,#22d3ee22)}
+#player .ppop::-webkit-scrollbar,#drawer::-webkit-scrollbar{width:8px}
+#player .ppop::-webkit-scrollbar-thumb,#drawer::-webkit-scrollbar-thumb{background:#ffffff2a;border-radius:8px}
+
+/* Enhancer popup */
+#penhpop{width:352px;max-width:352px;padding:14px!important}
+#penhpop .enh-h{display:flex;flex-direction:column;gap:2px;padding:2px 4px 12px}
+#penhpop .enh-h b{font-size:15px;letter-spacing:-.01em}
+#penhpop .enh-h small{font-size:11.5px;color:#ffffff90}
+#penhpop .enh-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+#penhpop .enh-grid button{display:flex!important;flex-direction:column;align-items:stretch;gap:7px;width:auto!important;padding:7px!important;border-radius:14px!important;background:#ffffff0d!important;border:1px solid transparent!important;text-align:center!important;font-size:12px!important}
+#penhpop .enh-grid button:hover{background:#ffffff1c!important}
+#penhpop .enh-grid button.on{border-color:var(--acc2)!important;background:#22d3ee14!important;box-shadow:0 0 0 1px var(--acc2) inset}
+#penhpop .enh-sw{height:42px;border-radius:9px;box-shadow:inset 0 0 0 1px #ffffff1a}
+#penhpop .enh-int{display:flex;align-items:center;gap:12px;margin-top:14px;padding:0 4px;font-size:12.5px;font-weight:600}
+#penhpop .enh-int span{color:#ffffffb0}
+#penhpop .enh-int b{min-width:38px;text-align:right;font-variant-numeric:tabular-nums}
+#penhpop #penhint{flex:1;-webkit-appearance:none;appearance:none;height:18px;background:transparent;cursor:pointer;margin:0}
+#penhpop #penhint::-webkit-slider-runnable-track{height:4px;border-radius:99px;background:linear-gradient(to right,var(--acc),var(--acc2) var(--i,100%),#ffffff2e var(--i,100%))}
+#penhpop #penhint::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#fff;margin-top:-5px;box-shadow:0 1px 8px #000a}
+#penhfx{position:absolute;inset:0;pointer-events:none;z-index:1}
+#penhfx i{position:absolute;inset:0;display:block}
+
+/* Side drawer (servers / episodes) */
+#player #drawer{background:rgba(10,12,18,.9);border-left:1px solid var(--pl);backdrop-filter:blur(28px);box-shadow:-30px 0 80px -30px #000}
+#player #drawer h3{font-size:20px;letter-spacing:-.01em}
+#player #drawer .eprow{border-radius:16px;transition:transform .18s var(--pt),border-color .18s,background .18s}
+#player #drawer .eprow:hover{transform:translateX(-2px)}
+
+/* Loading screen */
+#player #pload .pspin{width:46px;height:46px;border-radius:50%;border:3px solid #ffffff22;border-top-color:#fff;border-right-color:var(--acc2);animation:plspin .75s linear infinite;margin:16px auto;background:none}
+@keyframes plspin{to{transform:rotate(360deg)}}
+#player #pload #pltitle{font-size:22px;font-weight:800;letter-spacing:-.02em}
+
+/* Keyboard focus */
+#player #pui button:focus-visible{outline:2px solid var(--acc2);outline-offset:2px}
+
+/* Mini player */
+#player.mini #pui .ptop{padding:8px 10px}
+#player.mini #pui .ptop button:not(#pback){display:none}
+#player.mini #pui .pttl span{font-size:12px;max-width:200px}
+#player.mini #penhfx{border-radius:14px}

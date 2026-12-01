@@ -278,7 +278,7 @@ async function viewHome() {
       + (rate ? `<div class="hrates"><span class="rt ${rateSrc === 'IMDb' ? 'imdb' : 'tmdb'}">${rateSrc} ${rate}</span></div>` : '')
       + `<p class="hdesc">${esc((full && full.meta.overview) || item.description || '')}</p>`
       + (metaLine ? `<div class="hmeta2">${esc(metaLine)}</div>` : '')
-      + `<div class="hbtns"><button class="hplay" id="hplay">Discover</button><button class="hmore" id="hmore">${fav ? '✓' : '+'}</button><button class="hadd" id="hadd">›</button></div>`
+      + `<div class="hbtns"><button class="hplay" id="hplay"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.6v12.8a1 1 0 0 0 1.5.86l10.4-6.4a1 1 0 0 0 0-1.72L9.5 4.74A1 1 0 0 0 8 5.6z"/></svg>Watch now</button><button class="hmore" id="hmore">${fav ? '✓' : '+'}</button><button class="hadd" id="hadd" title="Details"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/></svg></button></div>`
       + (stars ? `<div class="hstar">Starring ${esc(stars)}</div>` : '');
     $('#hplay').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
     $('#hmore').onclick = () => { toggleFav(item); const b = $('#hmore'); if (b) b.textContent = isFav(item) ? '✓' : '+'; toast(isFav(item) ? 'Added to My list' : 'Removed from My list'); };
@@ -1470,6 +1470,7 @@ let epImgFilling = null;
 const epStillCache = {};
 async function ensurePlayerEpImages() {
   const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return;
+  try { c.eps.forEach(e => { if (e && e.extImage === undefined) e.extImage = e.image || ''; }); } catch {}
   try {
     if (c.eps.length > 1) {
       const imgs = c.eps.map(e => e.image || '');
@@ -1497,10 +1498,27 @@ async function ensurePlayerEpImages() {
     cc.epImgDone = true;
     try {
       const dr = $('#drawer');
-      if (dr && !dr.hidden && dr.dataset.k === 'Episodes' && window.__playerCtx === cc) dr.querySelectorAll('.eprow').forEach(row => { const e = cc.eps[+row.dataset.ep]; const t = row.querySelector('.epthumb'); if (t) t.style.backgroundImage = e && e.image ? `url('${e.image}')` : 'none'; });
+      if (dr && !dr.hidden && dr.dataset.k === 'Episodes' && window.__playerCtx === cc) dr.querySelectorAll('.eprow').forEach(row => { const e = cc.eps[+row.dataset.ep]; if (row.dataset.th) epThumbApply(row, cc, e); });
     } catch {}
   })();
   try { await epImgFilling; } catch {} finally { epImgFilling = null; }
+}
+// Episode thumbnail: TMDB still first, then whatever the extension gave, then the show art;
+// each candidate is verified so a dead URL can never leave a blank box.
+function epThumbApply(row, c, e) {
+  const t = row.querySelector('.epthumb'); if (!t || !e) return;
+  row.dataset.th = '1';
+  const m = (c && c.meta) || {};
+  const list = [e.image, e.extImage, e.thumbnail, e.thumb, e.posterUrl, e.poster, e.img, e.cover, m.backdrop, m.background, m.poster]
+    .filter((u, i, a) => u && typeof u === 'string' && a.indexOf(u) === i);
+  let k = 0;
+  const next = () => {
+    if (k >= list.length) { t.classList.add('noimg'); t.style.backgroundImage = 'none'; return; }
+    const u = list[k++], im = new Image();
+    im.onload = () => { t.classList.remove('noimg'); t.style.backgroundImage = `url("${u.replace(/"/g, '%22')}")`; };
+    im.onerror = next; im.src = u;
+  };
+  next();
 }
 window.openPlayerEpisodes = () => {
   const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return toast('This plays a single movie.');
@@ -1514,10 +1532,14 @@ window.openPlayerEpisodes = () => {
       const n = epNumOf(e, i);
       const img = e.image || '';
       const cur = i === c.epIdx;
-      return `<button class="eprow${cur ? ' cur' : ''}" data-ep="${i}"><span class="epnum">${cur ? '▶' : n}</span><span class="epthumb" style="background-image:url('${esc(img)}')"></span><span class="ept"><b>${esc(e.title || ('Episode ' + n))}</b><small>${cur ? 'Episode ' + n + ' · Now playing' : 'Episode ' + n}</small></span></button>`;
+      return `<button class="eprow${cur ? ' cur' : ''}" data-ep="${i}"><span class="epnum">${cur ? '▶' : n}</span><span class="epthumb" data-n="${n}" style="background-image:url('${esc(img)}')"></span><span class="ept"><b>${esc(e.title || ('Episode ' + n))}</b><small>${cur ? 'Episode ' + n + ' · Now playing' : 'Episode ' + n}</small></span></button>`;
     }).join('') + `</div>`;
   $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); };
   dr.querySelectorAll('[data-ep]').forEach(b => b.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); playEpisode(+b.dataset.ep); });
+  try {
+    const io = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { io.unobserve(en.target); epThumbApply(en.target, c, c.eps[+en.target.dataset.ep]); } }), { root: dr.querySelector('.drlist'), rootMargin: '400px' });
+    dr.querySelectorAll('.eprow').forEach(r => io.observe(r));
+  } catch { dr.querySelectorAll('.eprow').forEach(r => epThumbApply(r, c, c.eps[+r.dataset.ep])); }
   ensurePlayerEpImages().catch(() => {});
 };
 async function playEpisode(i) {
