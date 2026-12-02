@@ -39,6 +39,7 @@ object HikariRunnerMain {
     private val lock = Any()
     private val providers = ConcurrentHashMap<String, HikariProvider>()
     private val pending = ConcurrentHashMap<Long, CompletableFuture<JSONArray>>()
+    private val pendingRender = ConcurrentHashMap<Long, CompletableFuture<String>>()
     private val cids = AtomicLong(0)
 
     @JvmStatic
@@ -54,7 +55,13 @@ object HikariRunnerMain {
             if (line.isBlank()) continue
             val req = try { JSONObject(line) } catch (_: Throwable) { continue }
             if (req.optString("op") == "cbresult") {
-                pending.remove(req.optLong("cid"))?.complete(req.optJSONArray("results") ?: JSONArray())
+                val cid = req.optLong("cid")
+                // Rendered-HTML callback (globe/manual + getStringSmart fallback).
+                if (pendingRender.containsKey(cid)) {
+                    pendingRender.remove(cid)?.complete(req.optString("html", ""))
+                    continue
+                }
+                pending.remove(cid)?.complete(req.optJSONArray("results") ?: JSONArray())
                 continue
             }
             scope.launch { handle(req) }
@@ -74,6 +81,20 @@ object HikariRunnerMain {
             .put("script", script ?: JSONObject.NULL).put("ua", ua ?: JSONObject.NULL).put("referer", referer ?: JSONObject.NULL)
         send(m)
         return try { fut.get(timeoutMs + 15_000, TimeUnit.MILLISECONDS) } catch (_: Throwable) { pending.remove(cid); JSONArray() }
+    }
+
+    /** Rendered-HTML fetch for Cloudflare/WAF pages: loads [url] in Electron and
+     *  returns document.documentElement.outerHTML (empty string on failure). Used by
+     *  Http.getStringSmart/getStringRendered so Hikari extensions match Android. */
+    @JvmStatic
+    fun requestRenderedHtml(url: String, timeoutMs: Long, script: String?, ua: String?, referer: String?): String? {
+        val cid = cids.incrementAndGet()
+        val fut = CompletableFuture<String>()
+        pendingRender[cid] = fut
+        val m = JSONObject().put("cb", "render").put("cid", cid).put("url", url).put("timeout", timeoutMs)
+            .put("script", script ?: JSONObject.NULL).put("ua", ua ?: JSONObject.NULL).put("referer", referer ?: JSONObject.NULL)
+        send(m)
+        return try { fut.get(timeoutMs + 15_000, TimeUnit.MILLISECONDS).takeIf { it.isNotEmpty() } } catch (_: Throwable) { pendingRender.remove(cid); null }
     }
 
     private suspend fun handle(req: JSONObject) {
