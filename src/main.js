@@ -945,21 +945,21 @@ async function _csStart() {
   });
   try { await csCall('ping', {}, 90000); } catch (e) { try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
-  // Loads run in parallel: one hanging plugin must never stall the rest.
-  // Attribute live names per file (before/after diff around its own load) so
-  // the UI can link an installed plugin to its live provider even when the
-  // names differ ("AnikotoProvider" file vs "Anikoto" provider).
+  // Loads run SEQUENTIALLY: the file->live attribution below diffs the provider
+  // list before/after each file's own load, which is only meaningful one file
+  // at a time. Parallel loads credited every provider to every file, so Home
+  // resolved every installed plugin to whichever provider registered first.
   csLoadErrors = [];
-  await Promise.all(fs.readdirSync(dir).filter(f => f.endsWith('.cs3')).map(async (f) => {
+  for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.cs3'))) {
     const fp = path.join(dir, f), before = new Set(csProviders.map(p => p.name));
     try {
       const r = await csCall('plugin', { path: fp, trust: true /* universal Thread fix: never block on Disallowed java.lang.Thread (bridge also auto-retries) */ }, 120000);
       const after = Array.isArray(r) ? r : await csCall('providers').catch(() => csProviders);
       csProviders = after;
       const fresh = after.map(p => p.name).filter(n => !before.has(n));
-      csFileLive[fp] = fresh.length ? fresh : (csFileLive[fp] || []);
+      if (fresh.length) csFileLive[fp] = fresh;
     } catch (e) { csLoadErrors.push(f + ': ' + e.message); }
-  }));
+  }
   csLoadErrors = csLoadErrors.slice(-30);
   csProviders = await csCall('providers').catch(() => csProviders);
   persistCsLive();
@@ -1058,7 +1058,12 @@ function cfMainUrlFor(name) {
   // Resolve the provider's SITE url, never a repo/.cs3 file url.
   // Installed names ("IdlixProvider") often differ from live names ("Idlix"),
   // so: exact live -> liveNames/liveIds mapping -> fuzzy -> plugin mainUrl.
-  // Returns null (caller throws) instead of a github/raw file origin.
+  // Stored file->live mappings can over-attribute (parallel loads credited
+  // every provider to every file), so mapped candidates are best-matched by
+  // name — never blindly the first. Returns null (caller throws) instead of a
+  // github/raw file origin.
+  const isSiteUrl = (u) => { try { const s = String(u || ''); if (!/^https?:\/\//i.test(s)) return false; if (/\.cs3($|\?)/i.test(s) || /\.jar($|\?)/i.test(s) || /\.json($|\?)/i.test(s)) return false; const h = new URL(s).hostname.toLowerCase(); return h !== 'github.com' && h !== 'raw.githubusercontent.com' && !h.endsWith('.github.io'); } catch { return false; } };
+  const score = (q, live) => { const a = String(q || ''), b = String(live || '').toLowerCase(); if (!a || !b) return 9; if (b === a) return 0; const x = a.replace(/[^a-z0-9]+/g, ''), y = b.replace(/[^a-z0-9]+/g, ''); if (x && x === y) return 0; if (x && y && (x.includes(y) || y.includes(x))) return 1; return 2; };
   try {
     const n = String(name || '').toLowerCase();
     if (!n) return null;
@@ -1068,25 +1073,21 @@ function cfMainUrlFor(name) {
     if (liveHk && liveHk.mainUrl) return liveHk.mainUrl;
     for (const r of (store.cs3 || [])) for (const pl of (r.plugins || [])) {
       if (String(pl.name || '').toLowerCase() !== n) continue;
-      for (const ln of (pl.liveNames || [])) {
-        const hit = (csProviders || []).find(x => x.name === ln);
-        if (hit && hit.mainUrl) return hit.mainUrl;
-      }
-      if (pl.mainUrl) return pl.mainUrl; // repo metadata site, if present
+      const hits = (pl.liveNames || []).map(ln => (csProviders || []).find(x => x.name === ln)).filter(h => h && h.mainUrl);
+      if (hits.length) { hits.sort((a, b2) => score(n, a.name) - score(n, b2.name)); return hits[0].mainUrl; }
+      if (isSiteUrl(pl.mainUrl)) return pl.mainUrl;
     }
     for (const r of (store.hikari || [])) for (const pl of (r.plugins || [])) {
       if (String(pl.name || '').toLowerCase() !== n) continue;
-      for (const lid of (pl.liveIds || [])) {
-        const hit = (hkProviders || []).find(x => x.id === lid);
-        if (hit && hit.mainUrl) return hit.mainUrl;
-      }
-      if (pl.mainUrl) return pl.mainUrl;
+      const hits = (pl.liveIds || []).map(lid => (hkProviders || []).find(x => x.id === lid)).filter(h => h && h.mainUrl);
+      if (hits.length) { hits.sort((a, b2) => score(n, a.name || a.id) - score(n, b2.name || b2.id)); return hits[0].mainUrl; }
+      if (isSiteUrl(pl.mainUrl)) return pl.mainUrl;
     }
     // Fuzzy: live "Idlix" <-> installed "IdlixProvider".
-    const fuzzyCs = (csProviders || []).find(x => { const ln = String(x.name || '').toLowerCase(); return ln && (ln.includes(n) || n.includes(ln)) && x.mainUrl; });
-    if (fuzzyCs) return fuzzyCs.mainUrl;
-    const fuzzyHk = (hkProviders || []).find(x => { const a = String(x.name || '').toLowerCase(), b = String(x.id || '').toLowerCase(); return ((a && (a.includes(n) || n.includes(a))) || (b && (b.includes(n) || n.includes(b)))) && x.mainUrl; });
-    if (fuzzyHk) return fuzzyHk.mainUrl;
+    const fuzzyCs = (csProviders || []).map(x => ({ x, s: score(n, x.name) })).filter(e => e.s <= 1 && e.x.mainUrl).sort((a, b2) => a.s - b2.s);
+    if (fuzzyCs.length) return fuzzyCs[0].x.mainUrl;
+    const fuzzyHk = (hkProviders || []).map(x => ({ x, s: Math.min(score(n, x.name), score(n, x.id)) })).filter(e => e.s <= 1 && e.x.mainUrl).sort((a, b2) => a.s - b2.s);
+    if (fuzzyHk.length) return fuzzyHk[0].x.mainUrl;
   } catch {}
   return null;
 }
@@ -1336,10 +1337,12 @@ async function _hkStart() {
     if (hkWant && code !== 0 && hkRestarts < 3) { hkRestarts++; setTimeout(() => { hkStart().then(() => { hkRestarts = 0; logInfo('Hikari engine recovered (' + hkProviders.length + ' providers)'); }).catch((e) => logErr('Hikari restart failed:', e.message)); }, 10000 * hkRestarts); }
   });
   try { await hkCall('ping', {}, 60000); } catch (e) { try { p.kill(); } catch {} throw new Error('Hikari engine failed to start: ' + (hkErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
-  // Loads run in parallel: one hanging extension must never stall the rest.
-  await Promise.all(fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar')).map(async (f) => {
+  // Loads run SEQUENTIALLY so each jar's live-id attribution (before/after
+  // diff in hkLoadJar) credits only that jar's own providers. Parallel loads
+  // credited every provider to every file, pinning Home to one catalogue.
+  for (const f of fs.readdirSync(hkJarDir()).filter(f => f.endsWith('.jar'))) {
     try { await hkLoadJar(path.join(hkJarDir(), f)); } catch (e) { hkErrors.push(f + ': ' + e.message); }
-  }));
+  }
   hkErrors = hkErrors.slice(-30);
   return hkProviders;
 }

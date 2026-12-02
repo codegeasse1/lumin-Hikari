@@ -131,15 +131,30 @@ const csFailFor = (fname) => {
   if (!n) return null;
   return (S.csErrors || []).find(e => { const m = normName(String(e).split(':')[0]); return m && (m.includes(n) || n.includes(m)); }) || null;
 };
+// Best-match score between an installed plugin name and a live provider name.
+// Stored file->live mappings can over-attribute (parallel engine loads all
+// credited every provider to every file), so when several mapped candidates
+// exist we must pick the name that actually matches — never blindly the first
+// (that bug pinned every provider's Home rows + hero to 5movierulz).
+const liveScore = (installedLower, liveLower) => {
+  if (!installedLower || !liveLower) return 9;
+  if (liveLower === installedLower) return 0;
+  const a = installedLower.replace(/[^a-z0-9]+/g, ''), b = liveLower.replace(/[^a-z0-9]+/g, '');
+  if (a && a === b) return 0;
+  if (a && b && (a.includes(b) || b.includes(a))) return 1;
+  return 2;
+};
 // Live-engine lookups that survive renames: an installed plugin links to its
 // live provider through the recorded file->live mapping (built at load time),
 // falling back to exact name match. Returns the live provider object or null.
 const csLiveFor = (installedName) => {
   const n = String(installedName).toLowerCase();
+  const cands = [];
   for (const r of (S.cs3 || [])) for (const p of (r.plugins || [])) {
     if (String(p.name).toLowerCase() !== n) continue;
-    for (const ln of (p.liveNames || [])) { const hit = (S.csProviders || []).find(x => x.name === ln); if (hit) return hit; }
+    for (const ln of (p.liveNames || [])) { const hit = (S.csProviders || []).find(x => x.name === ln); if (hit && !cands.includes(hit)) cands.push(hit); }
   }
+  if (cands.length) { cands.sort((x, y) => liveScore(n, String(x.name || '').toLowerCase()) - liveScore(n, String(y.name || '').toLowerCase())); return cands[0]; }
   return (S.csProviders || []).find(x => String(x.name).toLowerCase() === n) || null;
 };
 const hkLiveListFor = (installedName) => {
@@ -149,6 +164,7 @@ const hkLiveListFor = (installedName) => {
     for (const id of (p.liveIds || [])) { const hit = (S.hkProviders || []).find(x => x.id === id); if (hit && !out.includes(hit)) out.push(hit); }
   }
   if (!out.length) { const hit = (S.hkProviders || []).find(x => String(x.name || '').toLowerCase() === n); if (hit) out.push(hit); }
+  else out.sort((x, y) => liveScore(n, String(x.name || '').toLowerCase()) - liveScore(n, String(y.name || '').toLowerCase()));
   return out;
 };
 // Reverse maps: live provider name/id -> installed plugin name (for pend keys
