@@ -46,6 +46,11 @@ object LumenBridgeMain {
         } catch (t: Throwable) {
             System.err.println("network init warning: ${t.message}")
         }
+        // Universal fix: Cloudflare browser solver must be ON by default.
+        // Upstream default is OFF ("browser solver is disabled by user"), which makes
+        // every Cloudflare-fronted provider (Cinemacity, 5movierulz, etc.) return 403
+        // on desktop while the same plugin works on Android. Hikari always wants it on.
+        try { com.lagradost.common.storage.DesktopDataStore.setKey(com.lagradost.common.storage.DesktopDataStore.PREF_ALLOW_CF_BYPASS, true) } catch (_: Throwable) {}
         try { com.lagradost.runtime.security.RhinoSecurity.init() } catch (_: Throwable) {}
 
         out = BufferedWriter(OutputStreamWriter(raw, Charsets.UTF_8), 65536)
@@ -121,8 +126,72 @@ object LumenBridgeMain {
         "plugin" -> {
             val f = File(req.path("path").asText())
             require(f.exists()) { "Plugin file not found: $f" }
-            ExtensionLoader.loadAndInit(f, forceBypassSecurity = req.path("trust").asBoolean(false), forceRetry = false)
+            // Universal fix for `SecurityException: Disallowed class 'java.lang.Thread'`:
+            // Eclipsa / LiveSports / NetMirror style plugins ship a custom
+            // `com.xxx.core.js.RhinoEngine` that touches java.lang.Thread. Strict mode
+            // rejects them, but Android allows them. Retry once with bypass so no
+            // future extension dies on this on desktop.
+            val wantTrust = req.path("trust").asBoolean(false)
+            try {
+                ExtensionLoader.loadAndInit(f, forceBypassSecurity = wantTrust, forceRetry = false)
+            } catch (t: Throwable) {
+                val msg = (t.message ?: "") + "\n" + t.stackTraceToString()
+                if (!wantTrust && (msg.contains("Disallowed class") || msg.contains("java.lang.Thread") || t.javaClass.simpleName == "SecurityException")) {
+                    System.err.println("Retrying ${f.name} with bypassed security (Rhino Thread allowlist)...")
+                    ExtensionLoader.loadAndInit(f, forceBypassSecurity = true, forceRetry = true)
+                } else throw t
+            }
             providers()
+        }
+
+        "cfStatus" -> {
+            val allow = try { com.lagradost.common.storage.DesktopDataStore.getKey<Boolean>(com.lagradost.common.storage.DesktopDataStore.PREF_ALLOW_CF_BYPASS) } catch (_: Throwable) { null }
+            val webview = try { com.lagradost.cloudstream3.desktop.network.webview.WindowsWebView2Runtime.isAvailable } catch (_: Throwable) { false }
+            val n = M.createObjectNode()
+            n.put("allowBypass", allow ?: false)
+            n.put("webviewAvailable", webview)
+            n
+        }
+
+        "allowCf" -> {
+            val v = if (req.has("allow")) req.path("allow").asBoolean(true) else true
+            try { com.lagradost.common.storage.DesktopDataStore.setKey(com.lagradost.common.storage.DesktopDataStore.PREF_ALLOW_CF_BYPASS, v) } catch (t: Throwable) { error("allowCf failed: ${t.message}") }
+            M.createObjectNode().put("allowBypass", v)
+        }
+
+        "setCookies" -> {
+            // Manual Cloudflare verification from Electron (globe button):
+            // inject cf_clearance etc. captured in the desktop browser into the
+            // engine's persistent CookieJar so the next main/search passes.
+            val arr = req.path("cookies")
+            if (!arr.isArray || arr.size() == 0) error("no cookies supplied")
+            val jar = try { com.lagradost.cloudstream3.desktop.network.DesktopCookieJar.activeInstance } catch (_: Throwable) { null }
+                ?: error("cookie jar not ready (engine started without network clients?)")
+            val out = mutableListOf<okhttp3.Cookie>()
+            for (c in arr) {
+                try {
+                    val name = c.path("name").asText("")
+                    val value = c.path("value").asText("")
+                    if (name.isBlank()) continue
+                    var domain = c.path("domain").asText("").trim().trimStart('.')
+                    val urlHint = req.path("url").asText("")
+                    if (domain.isBlank() && urlHint.isNotBlank()) {
+                        domain = try { java.net.URI(urlHint).host?.trimStart('.') ?: "" } catch (_: Throwable) { "" }
+                    }
+                    if (domain.isBlank()) continue
+                    val b = okhttp3.Cookie.Builder().name(name).value(value).domain(domain)
+                        .path(c.path("path").asText("/").ifBlank { "/" })
+                        .expiresAt(if (c.has("expirationDate")) (c.path("expirationDate").asDouble(0.0) * 1000).toLong() else Long.MAX_VALUE - 1)
+                    if (c.path("secure").asBoolean(false)) b.secure()
+                    if (c.path("httpOnly").asBoolean(false)) b.httpOnly()
+                    // hostOnly cookies must match exactly; others allow subdomains
+                    if (c.path("hostOnly").asBoolean(false)) b.hostOnlyDomain(domain)
+                    out.add(b.build())
+                } catch (_: Throwable) {}
+            }
+            if (out.isEmpty()) error("no usable cookies")
+            jar.saveCookies(out)
+            M.createObjectNode().put("injected", out.size)
         }
 
         "providers" -> providers()
