@@ -1055,14 +1055,38 @@ handlers['cs:reload'] = async () => {
 // main/search passes. Works for every present and future provider.
 const cfSes = () => session.fromPartition('persist:cfverify');
 function cfMainUrlFor(name) {
+  // Resolve the provider's SITE url, never a repo/.cs3 file url.
+  // Installed names ("IdlixProvider") often differ from live names ("Idlix"),
+  // so: exact live -> liveNames/liveIds mapping -> fuzzy -> plugin mainUrl.
+  // Returns null (caller throws) instead of a github/raw file origin.
   try {
-    const p = (csProviders || []).find(x => x.name === name);
-    if (p && p.mainUrl) return p.mainUrl;
-    const h = (hkProviders || []).find(x => x.id === name || x.name === name);
-    if (h && h.mainUrl) return h.mainUrl;
+    const n = String(name || '').toLowerCase();
+    if (!n) return null;
+    const liveCs = (csProviders || []).find(x => String(x.name || '').toLowerCase() === n);
+    if (liveCs && liveCs.mainUrl) return liveCs.mainUrl;
+    const liveHk = (hkProviders || []).find(x => String(x.id || '').toLowerCase() === n || String(x.name || '').toLowerCase() === n);
+    if (liveHk && liveHk.mainUrl) return liveHk.mainUrl;
     for (const r of (store.cs3 || [])) for (const pl of (r.plugins || [])) {
-      if (pl.name === name && pl.url) { try { return new URL(pl.url).origin; } catch {} }
+      if (String(pl.name || '').toLowerCase() !== n) continue;
+      for (const ln of (pl.liveNames || [])) {
+        const hit = (csProviders || []).find(x => x.name === ln);
+        if (hit && hit.mainUrl) return hit.mainUrl;
+      }
+      if (pl.mainUrl) return pl.mainUrl; // repo metadata site, if present
     }
+    for (const r of (store.hikari || [])) for (const pl of (r.plugins || [])) {
+      if (String(pl.name || '').toLowerCase() !== n) continue;
+      for (const lid of (pl.liveIds || [])) {
+        const hit = (hkProviders || []).find(x => x.id === lid);
+        if (hit && hit.mainUrl) return hit.mainUrl;
+      }
+      if (pl.mainUrl) return pl.mainUrl;
+    }
+    // Fuzzy: live "Idlix" <-> installed "IdlixProvider".
+    const fuzzyCs = (csProviders || []).find(x => { const ln = String(x.name || '').toLowerCase(); return ln && (ln.includes(n) || n.includes(ln)) && x.mainUrl; });
+    if (fuzzyCs) return fuzzyCs.mainUrl;
+    const fuzzyHk = (hkProviders || []).find(x => { const a = String(x.name || '').toLowerCase(), b = String(x.id || '').toLowerCase(); return ((a && (a.includes(n) || n.includes(a))) || (b && (b.includes(n) || n.includes(b)))) && x.mainUrl; });
+    if (fuzzyHk) return fuzzyHk.mainUrl;
   } catch {}
   return null;
 }
@@ -1104,6 +1128,60 @@ handlers['cf:status'] = async () => {
   let st = { allowBypass: null, webviewAvailable: null };
   try { st = await csCall('cfStatus', {}, 15000); } catch (e) { st = { ...st, error: e.message }; }
   return st;
+};
+// ---- Backup & restore: one JSON file with every profile store.
+// Binaries (.cs3/.jar) are re-downloaded from their repo URLs on import,
+// so the file stays small and works across machines.
+handlers['backup:export'] = async () => {
+  const stores = {};
+  try {
+    for (const f of fs.readdirSync(dataDir()).filter(f => /^store(-.*)?\.json$/.test(f))) {
+      try {
+        const pid = f === 'store.json' ? 'default' : f.slice(6, -5);
+        stores[pidOk(pid)] = JSON.parse(fs.readFileSync(path.join(dataDir(), f), 'utf8'));
+      } catch {}
+    }
+  } catch (e) { throw new Error('Could not read settings: ' + e.message); }
+  if (!Object.keys(stores).length) stores[activeProfile] = store;
+  return { version: 1, app: 'hikari-desktop', exportedAt: new Date().toISOString(), stores };
+};
+handlers['backup:import'] = async (payload) => {
+  const data = typeof payload === 'string' ? JSON.parse(payload) : payload;
+  if (!data || !data.stores || typeof data.stores !== 'object' || !Object.keys(data.stores).length)
+    throw new Error('Not a Hikari backup file (missing stores).');
+  for (const [pid, st] of Object.entries(data.stores)) {
+    if (!st || typeof st !== 'object') continue;
+    fs.writeFileSync(storeFileFor(pidOk(pid)), JSON.stringify(st, null, 2));
+  }
+  load();
+  logInfo(`Backup restored (${Object.keys(data.stores).length} profiles) — re-downloading missing extensions…`);
+  // Re-download any installed-but-missing binaries in the background.
+  (async () => {
+    try {
+      const jobs = [];
+      for (const st of Object.values(data.stores)) {
+        for (const r of (st.cs3 || [])) for (const p of (r.plugins || [])) {
+          if (!p.installed || !p.url) continue;
+          const fp = path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`);
+          if (!fs.existsSync(fp)) jobs.push((async () => {
+            try { fs.mkdirSync(path.dirname(fp), { recursive: true }); fs.writeFileSync(fp, Buffer.from(await (await httpFile(p.url)).arrayBuffer())); logInfo('Restored ' + path.basename(fp)); } catch (e) { logErr('Restore download failed for ' + p.name + ':', e.message); }
+          })());
+        }
+        for (const r of (st.hikari || [])) for (const p of (r.plugins || [])) {
+          if (!p.installed || !p.url) continue;
+          const fp = path.join(dataDir(), 'hikari', String(p.name).replace(/[^\w.-]+/g, '_') + '.jar');
+          if (!fs.existsSync(fp)) jobs.push((async () => {
+            try { fs.mkdirSync(path.dirname(fp), { recursive: true }); fs.writeFileSync(fp, Buffer.from(await (await httpFile(p.url)).arrayBuffer())); logInfo('Restored ' + path.basename(fp)); } catch (e) { logErr('Restore download failed for ' + p.name + ':', e.message); }
+          })());
+        }
+      }
+      await Promise.all(jobs);
+      logInfo('Backup restore downloads finished — reloading engines…');
+      try { await csStart(); } catch (e) { logErr('cs engine after restore:', e.message); }
+      try { await hkStart(); } catch (e) { logErr('hk engine after restore:', e.message); }
+    } catch (e) { logErr('Restore background job:', e.message); }
+  })().catch(e => logErr('Restore background job:', e.message));
+  return store;
 };
 // Engines start automatically and keep retrying in the background — the user never starts them by hand.
 function autoStart(kind, fn, okMsg) {
