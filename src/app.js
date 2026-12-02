@@ -190,7 +190,7 @@ function pendingEngineHtml() {
     out.push({ kind: 'hk', name: p.name, fail: hkFailFor(p.name) });
   }
   if (!out.length) return '';
-  return out.map(o => `<div data-pending="${o.kind}:${esc(o.name.toLowerCase())}"><div class="rowhead"><h2>${esc(o.name)}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${o.kind}">Retry</button></div>${o.fail ? `<div class="empty err">Failed to load: ${esc(String(o.fail).slice(0, 300))}</div>` : `<div class="empty">Loading…</div>`}</div>`).join('');
+  return out.map(o => `<div data-pending="${o.kind}:${esc(o.name.toLowerCase())}"><div class="rowhead"><h2>${esc(o.name)}</h2><span class="sp"></span><button class="btn sm ghost" data-cfverify="${esc(o.name)}" title="Cloudflare check for ${esc(o.name)}">🌐</button><button class="btn sm ghost" data-retryeng="${o.kind}">Retry</button></div>${o.fail ? `<div class="empty err">Failed to load: ${esc(String(o.fail).slice(0, 300))}</div>` : `<div class="empty">Loading…</div>`}</div>`).join('');
 }
 
 // Upgrade the home hero to a high-quality TMDB backdrop once rows have loaded.
@@ -237,8 +237,9 @@ async function viewHome() {
   const provs = installedProviders();
   const sel = selProv();
   const selName = sel === 'all' ? 'All' : ((provs.find(p => PKEY(p.kind, p.id) === sel) || {}).name || 'All');
-  v.innerHTML = `<div class="homebar"><h1>Discover</h1><button class="provpill" id="provpill"><span class="dot"></span>${esc(selName)} ▾</button></div><div id="rows"><div class="empty">Loading…</div></div>`;
+  v.innerHTML = `<div class="homebar"><h1>Discover</h1><div style="display:flex;gap:8px;align-items:center"><button class="provpill" id="provpill"><span class="dot"></span>${esc(selName)} ▾</button><button class="provpill" id="cfglobe" title="Cloudflare check — if a provider shows empty / 403, tap 🌐, solve 'Verify you are human' in the window, close it, rows reload">🌐</button></div></div><div id="rows"><div class="empty">Loading…</div></div>`;
   $('#provpill').onclick = openProvDialog;
+  $('#cfglobe').onclick = () => cfVerifyForHome();
   const rows = $('#rows'); let html = '';
   const rowLoaders = [];
   const rowTitles = [];
@@ -301,9 +302,10 @@ async function viewHome() {
     } catch { return; }
     $('#hprev').onclick = () => { heroStop(); paintHero(hi - 1); heroStart(); };
     $('#hnext').onclick = () => { heroStop(); paintHero(hi + 1); heroStart(); };
-    // Provider pill lives ON the hero image (top-right, above everything) —
+    // Provider pill + globe live ON the hero image (top-right, above everything) —
     // the full-bleed hero slides up behind the header row, burying the old spot.
     try { const pp = $('#provpill'); if (pp && !heroEl.contains(pp)) { pp.classList.add('overhero'); heroEl.appendChild(pp); } } catch {}
+    try { const cg = $('#cfglobe'); if (cg && !heroEl.contains(cg)) { cg.classList.add('overhero'); heroEl.appendChild(cg); } } catch {}
     heroStart();
     paintHero(0);
   };
@@ -318,15 +320,50 @@ async function viewHome() {
   const rowHead = (titleHtml, btn) => {
     const m = String(titleHtml).match(/^(.*?)<span class="mute">(.*?)<\/span>\s*$/);
     const main = m ? m[1].trim() : titleHtml, tag = m ? m[2].replace(/^·\s*/, '').trim() : '';
-    return `<div class="rowhead"><h2><span class="racc"></span>${main}</h2>${tag ? `<span class="provtag">${esc(tag)}</span>` : ''}<span class="sp"></span>${btn}<button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button></div>`;
+    const cfProv = tag ? tag.split(/\s+/).pop() : '';
+    const cfBtn = cfProv ? `<button class="btn sm ghost" data-cfverify="${esc(cfProv)}" title="Cloudflare check for ${esc(cfProv)} — solve 'Verify you are human', then rows reload">🌐</button>` : '';
+    return `<div class="rowhead"><h2><span class="racc"></span>${main}</h2>${tag ? `<span class="provtag">${esc(tag)}</span>` : ''}<span class="sp"></span>${cfBtn}${btn}<button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button></div>`;
   };
+  const bindCfVerify = (root) => root.querySelectorAll('[data-cfverify]').forEach(b => b.onclick = (e) => { e.stopPropagation(); cfVerifyFlow(b.dataset.cfverify); });
+  // Globe-button flow: open the provider site visibly, let the user solve the
+  // Cloudflare challenge, inject cf_clearance into the JVM, then reload rows.
+  // Universal: works for every present and future provider, no per-site code.
+  async function cfVerifyFlow(providerName) {
+    if (!providerName) return toast('Pick a provider first');
+    toast(`Opening ${providerName} for verification — solve, then close the window…`);
+    try {
+      const r = await api('cf:verify', providerName);
+      toast(`Verified ${providerName} (${r.injected || 0} cookies) — reloading…`);
+    } catch (e) { return toast('Verify failed: ' + (e.message || e)); }
+    try { await views.home(); } catch {}
+  }
+  async function cfVerifyForHome() {
+    const sel = selProv();
+    if (sel && sel !== 'all') {
+      const { id } = PSPLIT(sel);
+      return cfVerifyFlow(id);
+    }
+    // "All" mode: verify every live CloudStream/Hikari provider one by one.
+    // Skips Stremio (no Cloudflare) and stops after the first that injects cookies.
+    const names = [...new Set([...(S.csProviders || []).map(p => p.name), ...(S.hkProviders || []).map(p => p.name || p.id)])];
+    if (!names.length) return toast('No engine providers installed yet');
+    toast(`Verifying ${names.length} providers — close each window after solving…`);
+    for (const n of names) {
+      try {
+        const r = await api('cf:verify', n);
+        if (r && r.injected) { toast(`Verified ${n} — reloading…`); break; }
+      } catch {}
+    }
+    try { await views.home(); } catch {}
+  }
+  window.cfVerifyFlow = cfVerifyFlow;
   const bindNav = (root) => root.querySelectorAll('[data-rnav]').forEach(b => b.onclick = () => { const row = b.closest('.rowhead').nextElementSibling; if (row && row.scrollBy) row.scrollBy({ left: row.clientWidth * 0.8 * +b.dataset.rnav, behavior: 'smooth' }); });
   const push = (title, items, loader) => {
     if (!(items && items.length)) return;
     heroSlide(items.find(x => x.background) || items[0]);
     let btn = '';
     if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(title.replace(/<[^>]*>/g, '')); btn = `<button class="shall" data-showall="${idx}">Show all</button>`; }
-    html += `${rowHead(title, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows); bindNav(rows);
+    html += `${rowHead(title, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`; rows.innerHTML = html; bindCards(rows); bindShowAll(rows); bindNav(rows); bindCfVerify(rows);
   };
   const bindShowAll = (root) => root.querySelectorAll('[data-showall]').forEach(b => b.onclick = () => openShowAll(rowTitles[+b.dataset.showall] || 'All', rowLoaders[+b.dataset.showall]));
   // Full-page catalogue browser with unlimited pagination (a real screen with a
@@ -389,14 +426,16 @@ async function viewHome() {
     const ex = rows.querySelector(`[data-rowwrap="${rk}"]`);
     if (ex) ex.innerHTML = wrap; else rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rk}" data-prow="${esc(pendKey)}">${wrap}</div>`);
     heroSlide(items.find(x => x.background) || items[0]);
-    bindCards(rows); bindShowAll(rows); bindRetry(rows); bindNav(rows);
+    bindCards(rows); bindShowAll(rows); bindRetry(rows); bindNav(rows); bindCfVerify(rows);
   };
+  const cfNameOfPend = (pendKey) => { try { const p = String(pendKey || '').split(':'); return p.length > 1 ? p.slice(1).join(':') : ''; } catch { return ''; } };
   const feedFailLive = (pendKey, rowKey, titleHtml, msg) => {
     if (tab !== 'home' || !document.body.contains(rows)) return;
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
     if (rows.querySelector(`[data-prow="${CSS.escape(pendKey)}"]`)) return; // already showing something (cache) for this provider
-    rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span><button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}</div></div>`);
-    bindRetry(rows);
+    const cfN = cfNameOfPend(pendKey) || String(titleHtml || '').replace(/<[^>]*>/g, '').trim().split(/\s+/).pop();
+    rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span>${cfN ? `<button class="btn sm ghost" data-cfverify="${esc(cfN)}" title="Cloudflare check for ${esc(cfN)}">🌐 Verify</button>` : ''}<button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}<br><small>Cloudflare? Tap 🌐 Verify, solve, close the window.</small></div></div>`);
+    bindRetry(rows); bindCfVerify(rows);
   };
   // Never let one provider hang the home screen: 25s cap each, all in parallel.
   const live = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' timed out')), ms))]);
@@ -407,7 +446,7 @@ async function viewHome() {
       try { const cached = await api('cache:get', stKey(a, c)).catch(() => null); if (cached && cached.metas && cached.metas.length) pushLive(title, mapStrem(a, c, cached), stLoader(a, c), 'st:none', rk, true); } catch {}
       if (tab !== 'home') return;
     }
-    html += pendingEngineHtml(); rows.innerHTML = html; bindShowAll(rows); bindRetry(rows);
+    html += pendingEngineHtml(); rows.innerHTML = html; bindShowAll(rows); bindRetry(rows); bindCfVerify(rows);
     // Stremio live refresh (cache already on screen).
     for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
       const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
