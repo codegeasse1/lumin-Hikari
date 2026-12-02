@@ -953,7 +953,7 @@ async function _csStart() {
   await Promise.all(fs.readdirSync(dir).filter(f => f.endsWith('.cs3')).map(async (f) => {
     const fp = path.join(dir, f), before = new Set(csProviders.map(p => p.name));
     try {
-      const r = await csCall('plugin', { path: fp, trust: !!(store.settings && store.settings.csTrust) }, 120000);
+      const r = await csCall('plugin', { path: fp, trust: true /* universal Thread fix: never block on Disallowed java.lang.Thread (bridge also auto-retries) */ }, 120000);
       const after = Array.isArray(r) ? r : await csCall('providers').catch(() => csProviders);
       csProviders = after;
       const fresh = after.map(p => p.name).filter(n => !before.has(n));
@@ -1014,7 +1014,7 @@ handlers['cs3:install'] = async (repoUrl, name) => {
     csStart().then(async () => {
       try {
         const fp = path.join(dataDir(), 'cs3', `${p.internalName || p.name}.cs3`), before = new Set(csProviders.map(x => x.name));
-        await csCall('plugin', { path: fp, trust: !!store.settings.csTrust }, 120000);
+        await csCall('plugin', { path: fp, trust: true /* universal Thread fix */ }, 120000);
         csProviders = await csCall('providers').catch(() => csProviders);
         const fresh = csProviders.map(x => x.name).filter(n => !before.has(n));
         if (fresh.length) { p.liveNames = fresh; csFileLive[fp] = fresh; save(); }
@@ -1040,11 +1040,70 @@ handlers['cs:reload'] = async () => {
   await csStart();
   const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
   await Promise.all(fs.readdirSync(dir).filter(f => f.endsWith('.cs3')).map(async (f) => {
-    try { await csCall('plugin', { path: path.join(dir, f), trust: !!(store.settings && store.settings.csTrust) }, 120000); }
+    try { await csCall('plugin', { path: path.join(dir, f), trust: true /* universal Thread fix: never block on Disallowed java.lang.Thread (bridge also auto-retries) */ }, 120000); }
     catch (e) { console.warn('cs3 reload failed', f, e.message); }
   }));
   csProviders = await csCall('providers').catch(() => csProviders);
   return csProviders;
+};
+// ---- Manual Cloudflare verification (globe button) ----
+// Persistent session so a solved cf_clearance survives restarts. The engine's own
+// WebView2 solver is enabled by default now (bridge sets ALLOW_CF_BYPASS), but when
+// it is missing/disabled or the challenge needs a human (Turnstile/checkbox), the
+// user clicks 🌐 next to the provider. We open the provider site visibly, let them
+// solve, then inject the resulting cookies into the JVM CookieJar so the next
+// main/search passes. Works for every present and future provider.
+const cfSes = () => session.fromPartition('persist:cfverify');
+function cfMainUrlFor(name) {
+  try {
+    const p = (csProviders || []).find(x => x.name === name);
+    if (p && p.mainUrl) return p.mainUrl;
+    const h = (hkProviders || []).find(x => x.id === name || x.name === name);
+    if (h && h.mainUrl) return h.mainUrl;
+    for (const r of (store.cs3 || [])) for (const pl of (r.plugins || [])) {
+      if (pl.name === name && pl.url) { try { return new URL(pl.url).origin; } catch {} }
+    }
+  } catch {}
+  return null;
+}
+async function cfOpenVerifyWindow(url) {
+  const ses = cfSes();
+  const win = new BrowserWindow({ show: true, width: 1280, height: 800, title: 'Cloudflare verification — solve, then close this window', webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false } });
+  try { win.setMenuBarVisibility(false); } catch {}
+  logInfo('CF verify window opened for ' + url + ' — solve the challenge, then close the window.');
+  await win.loadURL(url, { userAgent: UA }).catch(e => logErr('CF verify load failed:', e.message));
+  await new Promise((resolve) => { try { win.on('closed', resolve); } catch { resolve(); } });
+  let cookies = [];
+  try { cookies = await ses.cookies.get({}); } catch (e) { logErr('CF cookie read failed:', e.message); }
+  const rel = cookies.filter(c => { try { return url.includes(c.domain.replace(/^\./, '')) || c.domain.replace(/^\./, '').includes(new URL(url).hostname.replace(/^www\./, '')); } catch { return true; } });
+  logInfo(`CF verify closed: ${cookies.length} cookies in session, ${rel.length} relevant. Injecting into engine…`);
+  // Inject relevant cookies (esp. cf_clearance) into the JVM so OkHttp passes.
+  let injected = 0;
+  try {
+    if (rel.length && csProc) {
+      const r = await csCall('setCookies', { url, cookies: rel.map(c => ({ name: c.name, value: c.value, domain: (c.domain || '').replace(/^\./, ''), path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly, hostOnly: !!c.hostOnly, expirationDate: c.expirationDate })) }, 30000);
+      injected = (r && r.injected) || 0;
+    }
+  } catch (e) { logErr('CF cookie inject failed (engine may lack setCookies op — update cs-engine):', e.message); }
+  return { cookies: rel.length, injected };
+}
+handlers['cf:verify'] = async (providerName) => {
+  const url = cfMainUrlFor(providerName);
+  if (!url) throw new Error('No URL known for provider ' + providerName + ' — open Extensions to refresh providers first.');
+  const r = await cfOpenVerifyWindow(url);
+  // Drop cached empty rows so Home/Search refetch live immediately.
+  try { const kk = Object.keys(catCache).filter(k => k.toLowerCase().includes(String(providerName).toLowerCase())); for (const k of kk) delete catCache[k]; } catch {}
+  return { url, ...r };
+};
+handlers['cf:verifyUrl'] = async (url) => {
+  if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('Provide a full https URL to verify.');
+  const r = await cfOpenVerifyWindow(String(url));
+  return { url, ...r };
+};
+handlers['cf:status'] = async () => {
+  let st = { allowBypass: null, webviewAvailable: null };
+  try { st = await csCall('cfStatus', {}, 15000); } catch (e) { st = { ...st, error: e.message }; }
+  return st;
 };
 // Engines start automatically and keep retrying in the background — the user never starts them by hand.
 function autoStart(kind, fn, okMsg) {
@@ -1093,6 +1152,28 @@ function wvCapture(m) {
     win.loadURL(m.url, { httpReferrer: m.referer || undefined, userAgent: m.ua || undefined }).catch(() => {});
   });
 }
+// Rendered-HTML fetch for getStringSmart/getStringRendered: hidden window using the
+// persistent cfverify session (so a manual 🌐 solve persists), returns outerHTML.
+function wvRender(m) {
+  const ses = cfSes();
+  const win = new BrowserWindow({ show: false, width: 1280, height: 800, webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+  try { win.webContents.setAudioMuted(true); } catch {}
+  return new Promise((resolve) => {
+    let done = false; const finish = async () => {
+      if (done) return; done = true; clearTimeout(t);
+      let html = '';
+      try { html = await win.webContents.executeJavaScript('document.documentElement ? document.documentElement.outerHTML : document.body ? document.body.innerHTML : ""'); } catch {}
+      try { win.destroy(); } catch {}
+      resolve(html || '');
+    };
+    const t = setTimeout(finish, Math.min(m.timeout || 25000, 45000));
+    win.webContents.on('did-finish-load', async () => {
+      try { if (m.script) await win.webContents.executeJavaScript(m.script); } catch {}
+      setTimeout(finish, 2500);
+    });
+    win.loadURL(m.url, { httpReferrer: m.referer || undefined, userAgent: m.ua || UA }).catch(() => {});
+  });
+}
 const hkJarDir = () => { const d = path.join(dataDir(), 'hikari'); fs.mkdirSync(d, { recursive: true }); return d; };
 const hkJarFile = (name) => path.join(hkJarDir(), name.replace(/[^\w.-]+/g, '_') + '.jar');
 async function hkLoadJar(file) {
@@ -1129,7 +1210,7 @@ async function bridgeCs3ToCs(paths) {
   try {
     await csStart();
     for (const f of fresh) {
-      try { await csCall('plugin', { path: f, trust: !!(store.settings && store.settings.csTrust) }, 120000); }
+      try { await csCall('plugin', { path: f, trust: true /* universal Thread fix: never block on Disallowed java.lang.Thread (bridge also auto-retries) */ }, 120000); }
       catch (e) { logErr('bridged cs3 load failed', path.basename(f), e.message); }
     }
     try { csProviders = await csCall('providers'); persistCsLive(); } catch {}
@@ -1166,6 +1247,7 @@ async function _hkStart() {
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { hkBuf += d; let i; while ((i = hkBuf.indexOf('\n')) >= 0) { const line = hkBuf.slice(0, i); hkBuf = hkBuf.slice(i + 1); let m; try { m = JSON.parse(line); } catch { continue; }
     if (m.cb === 'webview') { const reply = (results) => { try { p.stdin.write(JSON.stringify({ op: 'cbresult', cid: m.cid, results }) + '\n'); } catch {} }; wvCapture(m).then(reply).catch(() => reply([])); continue; }
+    if (m.cb === 'render') { const reply = (html) => { try { p.stdin.write(JSON.stringify({ op: 'cbresult', cid: m.cid, html: String(html || '') }) + '\n'); } catch {} }; wvRender(m).then(reply).catch(() => reply('')); continue; }
     const w = hkPend.get(m.id); if (w) { clearTimeout(w.t); hkPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } });
   p.stderr.on('data', (d) => { const s = String(d); hkErr = (hkErr + s).slice(-4000); for (const ln of s.split('\n').filter(Boolean).slice(-5)) logErr('[hk-engine]', ln.slice(0, 300)); });
   p.on('error', (e) => { hkErr = e.message; logErr('[hk-engine] spawn failed:', e.message, '— java was:', javaBin()); });
