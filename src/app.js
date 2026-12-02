@@ -8,6 +8,14 @@ try {
 } catch {}
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let S = null, tab = 'home';
+// Hero detail cache: meta:full (TMDB/Cinemeta) results persist across tab
+// switches and home rebuilds, so the hero paints instantly from cache instead
+// of refetching + flashing every time you leave and come back. 24h TTL.
+const HERO_FULL_TTL = 24 * 3600 * 1000;
+const heroFullCache = new Map();
+const heroFullKey = (item) => `${item.type === 'movie' ? 'movie' : 'series'}|${item.name || ''}|${item.year || ''}|${item.tmdb || ''}`;
+const heroFullGet = (item) => { try { const e = heroFullCache.get(heroFullKey(item)); if (e && Date.now() - e.ts < HERO_FULL_TTL) return e.full; } catch {} return null; };
+const heroFullSet = (item, full) => { try { heroFullCache.set(heroFullKey(item), { ts: Date.now(), full }); if (heroFullCache.size > 200) heroFullCache.delete(heroFullCache.keys().next().value); } catch {} };
 const toast = (m) => { const t = $('#toast'); t.textContent = m; t.className = 'show'; clearTimeout(toast.t); toast.t = setTimeout(() => t.className = '', 3200); };
 const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message); } };
 const refresh = async () => { S = await api('store:get'); };
@@ -198,7 +206,8 @@ async function enrichHero(item) {
   try {
     if (!item || document.querySelector('.feat.tmdbup')) return;
     const type = item.type === 'movie' ? 'movie' : 'series';
-    const full = await api('meta:full', item.name, type, item.year, null, item.tmdb || null);
+    const full = heroFullGet(item) || await api('meta:full', item.name, type, item.year, null, item.tmdb || null);
+    if (full && !heroFullGet(item)) heroFullSet(item, full);
     const f = document.querySelector('.feat'); if (!f || !document.body.contains(f)) return;
     const bg = full.meta.backdrop || (full.slides || [])[0] || item.background || item.poster;
     if (bg) f.style.backgroundImage = `url('${bg}')`;
@@ -247,9 +256,12 @@ async function viewHome() {
   const heroCands = []; let hi = 0;
   const heroMeta = async (item) => {
     if (item.__full) return item.__full;
+    const cached = heroFullGet(item);
+    if (cached) { item.__full = cached; return cached; }
     try {
       const type = item.type === 'movie' ? 'movie' : 'series';
       item.__full = await api('meta:full', item.name, type, item.year, null, item.tmdb || null);
+      if (item.__full) heroFullSet(item, item.__full);
     } catch {}
     return item.__full;
   };
@@ -304,8 +316,13 @@ async function viewHome() {
     $('#hnext').onclick = () => { heroStop(); paintHero(hi + 1); heroStart(); };
     // Provider pill + globe live ON the hero image (top-right, above everything) —
     // the full-bleed hero slides up behind the header row, burying the old spot.
-    try { const pp = $('#provpill'); if (pp && !heroEl.contains(pp)) { pp.classList.add('overhero'); heroEl.appendChild(pp); } } catch {}
-    try { const cg = $('#cfglobe'); if (cg && !heroEl.contains(cg)) { cg.classList.add('overhero'); heroEl.appendChild(cg); } } catch {}
+    // Wrapped in one positioned container so pill + globe never overlap.
+    try {
+      let wrap = heroEl.querySelector('#provwrapOver');
+      if (!wrap) { wrap = document.createElement('div'); wrap.id = 'provwrapOver'; heroEl.appendChild(wrap); }
+      const pp = $('#provpill'); if (pp && pp.parentNode !== wrap) { pp.classList.add('overhero'); pp.classList.add('inwrap'); wrap.appendChild(pp); }
+      const cg = $('#cfglobe'); if (cg && cg.parentNode !== wrap) { cg.classList.add('overhero'); cg.classList.add('inwrap'); wrap.appendChild(cg); }
+    } catch {}
     heroStart();
     paintHero(0);
   };
@@ -325,6 +342,7 @@ async function viewHome() {
     return `<div class="rowhead"><h2><span class="racc"></span>${main}</h2>${tag ? `<span class="provtag">${esc(tag)}</span>` : ''}<span class="sp"></span>${cfBtn}${btn}<button class="rnav" data-rnav="-1">‹</button><button class="rnav" data-rnav="1">›</button></div>`;
   };
   const bindCfVerify = (root) => root.querySelectorAll('[data-cfverify]').forEach(b => b.onclick = (e) => { e.stopPropagation(); cfVerifyFlow(b.dataset.cfverify); });
+  const bindCfVerify2 = () => document.querySelectorAll('[data-cfverify2]').forEach(b => b.onclick = (e) => { e.stopPropagation(); cfVerifyFlow(b.dataset.cfverify2); });
   // Globe-button flow: open the provider site visibly, let the user solve the
   // Cloudflare challenge, inject cf_clearance into the JVM, then reload rows.
   // Universal: works for every present and future provider, no per-site code.
@@ -510,18 +528,31 @@ async function viewHome() {
           if (tab !== 'home') return;
         }
       } catch {}
-    } else if (kind === 'cs') { const p = (S.csProviders || []).find(x => x.name === id);
+    } else if (kind === 'cs') {
+      // Installed name ("IdlixProvider") often differs from live name ("Idlix"):
+      // resolve via live mapping + fuzzy match, never exact-only.
+      const p = csLiveFor(id) || (S.csProviders || []).find(x => x.name === id)
+        || (S.csProviders || []).find(x => { const ln = String(x.name || '').toLowerCase(), q = String(id || '').toLowerCase(); return ln && q && (ln.includes(q) || q.includes(ln)); });
       if (p && p.hasMainPage) {
         for (const mp of (p.mainPage || []).slice(0, 3)) {
           try { const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
             for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
           if (tab !== 'home') return;
         }
+      } else if (!p) {
+        const fail = csFailFor(id);
+        rows.innerHTML = fail ? `<div class="empty err">Failed to load ${esc(id)}: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button> <button class="btn sm ghost" data-cfverify2="${esc(id)}">🌐 Verify</button></div>`
+          : `<div class="empty">Loading ${esc(id)}…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
+        bindCfVerify2();
       } else {
-        rows.innerHTML = `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
+        // Live but no home rows: usually search-only or Cloudflare-blocked main page.
+        rows.innerHTML = `<div class="empty">${esc(p.name)} is installed and live, but has no home catalogue rows.<br><small>Try Search above, or tap 🌐 Verify if the site shows a Cloudflare check.</small></div><div style="text-align:center"><button class="btn sm ghost" data-cfverify2="${esc(p.name)}">🌐 Verify ${esc(p.name)}</button> <button class="btn sm" data-retryeng="cs">Retry</button></div>`;
+        bindCfVerify2();
       }
     } else if (kind === 'hk') {
-      const liveP = (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id);
+      const liveList = hkLiveListFor(id);
+      const liveP = liveList[0] || (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id)
+        || (S.hkProviders || []).find(x => { const q = String(id || '').toLowerCase(), a = String(x.name || '').toLowerCase(), b = String(x.id || '').toLowerCase(); return (a && (a.includes(q) || q.includes(a))) || (b && (b.includes(q) || q.includes(b))); });
       if (liveP) {
         for (const cat of (liveP.catalogs || []).slice(0, 6)) {
           try { push(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, await live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name), async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(liveP.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`; }
@@ -529,8 +560,9 @@ async function viewHome() {
         }
       } else {
         const fail = hkFailFor(id);
-        rows.innerHTML = fail ? `<div class="empty err">Failed to load: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
-          : `<div class="empty">Loading…</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`;
+        rows.innerHTML = fail ? `<div class="empty err">Failed to load ${esc(id)}: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
+          : `<div class="empty">${esc(id)} is installed and live, but has no home catalogue rows.<br><small>Try Search above, or tap 🌐 Verify if the site shows a Cloudflare check.</small></div><div style="text-align:center"><button class="btn sm ghost" data-cfverify2="${esc(id)}">🌐 Verify ${esc(id)}</button> <button class="btn sm" data-retryeng="hk">Retry</button></div>`;
+        bindCfVerify2();
       }
     } else {
       rows.innerHTML = '<div class="empty">That provider is no longer installed — pick another one.</div>';
@@ -538,7 +570,12 @@ async function viewHome() {
   }
   showHero();
   bindRetry(rows);
-  if (!html && !rows.querySelector('[data-rowwrap]')) rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
+  if (!html && !rows.querySelector('[data-rowwrap]')) {
+    if (sel !== 'all' && !multiOn()) {
+      const { id } = PSPLIT(sel);
+      rows.innerHTML = `<div class="empty">${esc(id)} returned no home rows.<br><small>Search-only provider, or Cloudflare-blocked main page.<br>Try Search, or tap 🌐 Verify next to the provider, solve, close the window.</small></div>`;
+    } else rows.innerHTML = '<div class="empty">No catalogs yet. Install an extension, or add a Stremio addon in Extensions.</div>';
+  }
   // Engines boot async (JVM cold start) — re-check while on home and fill in
   // catalogue rows the moment they go live, preserving scroll position.
   armPoll();
@@ -677,8 +714,8 @@ const runSearch = guard(async (q) => {
       if (a) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search')))
         mk(`${a.manifest.name} · ${c.type}`, (page) => api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q) + (page > 1 ? '&skip=' + ((page - 1) * 50) : '')).then(j => norm((j.metas || []).map(m => ({ ...m, type: m.type || (c.type === 'tv' ? 'series' : (c.type || 'movie')), base: a.base })))));
     }
-    else if (kind === 'cs') mk(`${id}`, (page) => api('cs:search', id, q, page).then(items => norm(items)));
-    else if (kind === 'hk') mk(`${id}`, (page) => api('hk:search', id, q, page).then(items => norm(items)));
+    else if (kind === 'cs') { const liveN = (csLiveFor(id) || {}).name || (S.csProviders || []).find(x => { const ln = String(x.name || '').toLowerCase(), q2 = String(id || '').toLowerCase(); return ln && q2 && (ln.includes(q2) || q2.includes(ln)); })?.name || id; mk(`${liveN}`, (page) => api('cs:search', liveN, q, page).then(items => norm(items))); }
+    else if (kind === 'hk') { const liveH = hkLiveListFor(id)[0] || (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id) || {}; const hid = liveH.id || id; mk(`${liveH.name || id}`, (page) => api('hk:search', hid, q, page).then(items => norm(items))); }
     else if (kind === 'nv') {
       try {
         const r = await api('meta:search', q);
@@ -1863,7 +1900,7 @@ async function viewSettings() {
   await refresh(); const v = $('#view');
   const c = S.settings || {};
   const save = async (o) => { S.settings = await api('settings:set', o); };
-  const tabs = [['general', 'General'], ['playback', 'Playback'], ['subs', 'Subtitles'], ['library', 'Library & anime'], ['shortcuts', 'Shortcuts'], ['diag', 'Diagnostics']];
+  const tabs = [['general', 'General'], ['playback', 'Playback'], ['subs', 'Subtitles'], ['library', 'Library & anime'], ['backup', 'Backup'], ['shortcuts', 'Shortcuts'], ['diag', 'Diagnostics']];
   v.innerHTML = `<h1>Settings</h1><p class="mute">Tune playback, subtitles and metadata. Changes save automatically.</p>
   <div class="setwrap"><div class="setnav">${tabs.map(([k, l]) => `<button data-set="${k}" class="${setTab === k ? 'on' : ''}">${l}</button>`).join('')}</div><div class="setbody" id="setbody"></div></div>`;
   v.querySelectorAll('[data-set]').forEach(b => b.onclick = () => { setTab = b.dataset.set; viewSettings(); });
@@ -1935,6 +1972,41 @@ async function viewSettings() {
     await loadU();
     $('#duc').onclick = guard(async () => { await api('data:clear', 'cache'); await loadU(); toast('Cache cleared'); });
     $('#dut').onclick = guard(async () => { await api('data:clear', 'torrents'); await loadU(); toast('Torrent downloads cleared'); });
+  } else if (setTab === 'backup') {
+    body.innerHTML = card('Backup', 'One JSON file with every profile: repos, installed extensions, settings, My list, Continue watching, resume positions and subtitle settings. Extensions re-download from their repos on restore.',
+      row2('Export backup', 'Downloads hikari-backup-YYYYMMDD.json.', `<div class="flex"><button class="btn sm" id="bkexp">Export backup</button><span class="mute" id="bkmsg"></span></div>`)
+      + row2('Restore backup', 'Replaces all profiles on this machine, then re-downloads missing extensions.', `<div class="flex"><input type="file" id="bkfile" accept=".json,application/json" style="max-width:260px"><button class="btn sm" id="bkimp">Restore</button></div>`));
+    const bkMsg = (t) => { const el = $('#bkmsg'); if (el) el.textContent = t; };
+    $('#bkexp').onclick = guard(async () => {
+      bkMsg('Collecting…');
+      const main = await api('backup:export');
+      const local = {};
+      try {
+        const keys = new Set(['hikari:profiles', 'hikari:profile', 'hikari:fav', 'hikari:cw', 'hikari:pos', 'hikari:sub']);
+        try { for (const p of JSON.parse(localStorage.getItem('hikari:profiles') || '[]')) { for (const k of ['fav', 'cw', 'pos', 'sub']) keys.add(`hikari:${p.id}:${k}`); } } catch {}
+        try { keys.add(`hikari:${profId()}:fav`); keys.add(`hikari:${profId()}:cw`); keys.add(`hikari:${profId()}:pos`); keys.add(`hikari:${profId()}:sub`); } catch {}
+        for (const k of keys) { try { const v = localStorage.getItem(k); if (v != null) local[k] = v; } catch {} }
+      } catch {}
+      const file = { version: 1, app: 'hikari-desktop', exportedAt: new Date().toISOString(), main, local };
+      const d = new Date(), pad = (n) => String(n).padStart(2, '0');
+      const name = `hikari-backup-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}.json`;
+      const blob = new Blob([JSON.stringify(file)], { type: 'application/json' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      bkMsg('Saved ' + name); toast('Backup exported');
+    });
+    $('#bkimp').onclick = guard(async () => {
+      const f = $('#bkfile').files[0]; if (!f) return toast('Pick a backup JSON first');
+      bkMsg('Restoring…');
+      const text = await f.text();
+      let d; try { d = JSON.parse(text); } catch { throw new Error('That file is not valid JSON'); }
+      if (!d.main || !d.main.stores) throw new Error('Not a Hikari backup file (missing main.stores)');
+      await api('backup:import', d.main);
+      try { for (const [k, v] of Object.entries(d.local || {})) localStorage.setItem(k, String(v)); } catch (e) { toast('Settings restored, but library restore was partial: ' + e.message); }
+      homeAlive = null; paintAvatar();
+      bkMsg('Restored — reloading…'); toast('Backup restored — extensions re-downloading in background');
+      await refresh(); go('home');
+    });
   } else if (setTab === 'shortcuts') {
     const rows = [['Space / K', 'Play / pause'], ['← / →', 'Seek ±3s (Shift: ±1s)'], ['J / L', 'Seek ∓10s'], ['↑ / ↓', 'Volume'], ['M', 'Mute'], ['F', 'Fullscreen'], ['V', 'Toggle subtitles'], ['I', 'Playback stats'], ['P', 'Picture in picture'], ['A', 'Cycle video fit'], ['E / Q', 'Episodes / Servers drawer'], ['N + Shift', 'Next episode'], ['G / H', 'Subtitle delay ∓100ms'], ['> / < + Shift', 'Speed +/−'], ['/', 'Reset speed'], ['Esc', 'Close player']];
     body.innerHTML = card('Shortcuts', 'Keyboard controls for the player.', rows.map(([k, d]) => `<div class="kv"><span><kbd>${esc(k)}</kbd></span><b>${esc(d)}</b></div>`).join(''));
