@@ -34,9 +34,23 @@ object Http {
         client.newCall(req(url, headers).post(rb).build()).execute().use { if (it.isSuccessful) it.body?.string() else null }
     } catch (_: Throwable) { null }
 
-    // No in-process browser here: the "smart"/rendered variants fall back to a plain GET.
-    fun getStringSmart(url: String, headers: Map<String, String> = emptyMap()): String? = getString(url, headers)
-    fun getStringRendered(url: String, timeoutMs: Long = 25_000): String? = getString(url)
+    // No in-process browser here: the "smart"/rendered variants ask Electron to
+    // render the page (same hidden-browser channel as WebViewResolver) so
+    // Cloudflare/WAF pages match Android instead of returning null.
+    fun getStringSmart(url: String, headers: Map<String, String> = emptyMap()): String? {
+        val plain = getString(url, headers)
+        if (plain != null && !isChallenge(plain)) return plain
+        return try { com.hikari.runner.HikariRunnerMain.requestRenderedHtml(url, 25_000, null, headers["User-Agent"], headers["Referer"]) } catch (_: Throwable) { plain }
+    }
+    fun getStringRendered(url: String, timeoutMs: Long = 25_000): String? {
+        return try { com.hikari.runner.HikariRunnerMain.requestRenderedHtml(url, timeoutMs, null, null, null) } catch (_: Throwable) { getString(url) }
+    }
+
+    private fun isChallenge(html: String): Boolean {
+        val h = html.take(4000).lowercase()
+        return h.contains("just a moment") || h.contains("cf-challenge") || h.contains("attention required")
+            || h.contains("verify you are human") || h.contains("checking your browser")
+    }
 
     fun getBytes(url: String, headers: Map<String, String> = emptyMap()): ByteArray? = try {
         get(url, headers).use { if (it.isSuccessful) it.body?.bytes() else null }
