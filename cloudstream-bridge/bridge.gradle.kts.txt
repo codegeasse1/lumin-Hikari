@@ -7,7 +7,7 @@ tasks.register("writeBridgeArgs") {
     dependsOn(cpFiles)
     val outFile = layout.buildDirectory.file("lumen-bridge.args")
     doLast {
-        val cp = cpFiles.asPath.replace("\\", "\\\\")
+        val cp = cpFiles.asPath.replace("\\", "/")
         outFile.get().asFile.writeText(
             "-Xmx1g\n-Djava.security.manager=allow\n-Djava.awt.headless=true\n-Dfile.encoding=UTF-8\n" +
                 "-cp \"$cp\"\ncom.lagradost.cloudstream3.desktop.bridge.LumenBridgeMain\n",

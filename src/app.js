@@ -262,8 +262,8 @@ async function viewHome() {
   $('#cfglobe').onclick = () => cfVerifyForHome();
   // Pull fresh live-engine state in parallel without blocking cached paint.
   await Promise.all([
-    api('cs:status').then(st => { if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); if (st && st.errors) S.csErrors = st.errors; }).catch(() => {}),
-    api('hk:status').then(st => { if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); if (st && st.errors) S.hkErrors = st.errors; }).catch(() => {}),
+    api('cs:status').then(st => { if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); S.csStarting = !!(st && st.starting); if (st && st.errors) S.csErrors = st.errors; S.csErr = (st && st.err) || S.csErr || ''; }).catch(() => {}),
+    api('hk:status').then(st => { if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); S.hkStarting = !!(st && st.starting); if (st && st.errors) S.hkErrors = st.errors; S.hkErr = (st && st.err) || S.hkErr || ''; }).catch(() => {}),
   ]);
   if (tab !== 'home') return;
   // JVM engines boot async — kick any installed-but-down engine now so its
@@ -531,31 +531,44 @@ async function viewHome() {
       const pend = (f.kind === 'cs' ? 'cs:' : 'hk:') + String(f.kind === 'cs' ? csInstalledFor(f.id) : (hkInstalledFor(f.id) || f.id)).toLowerCase();
       if (f.kind === 'cs') {
         const p = (S.csProviders || []).find(x => x.name === f.id);
-        if (!p || !p.hasMainPage || !(p.mainPage || []).length) return;
-        const mp = p.mainPage[0], ckey = `cs:${p.name}|${mp.name}|${mp.data}|1`;
+        if (!p || !p.hasMainPage || !(p.mainPage || []).length) { try { rows.querySelectorAll(`[data-pending="${CSS.escape(pend)}"]`).forEach(n => n.remove()); } catch {} return; }
+        const mps = (p.mainPage || []).slice(0, 2), mp0 = mps[0], ckey0 = `cs:${p.name}|${mp0.name}|${mp0.data}|1`;
         const title0 = `${esc(p.name)}`;
         try {
-          const cached = cacheMap[ckey];
+          const cached = cacheMap[ckey0];
           if (cached) for (const r of (cached.filter(r => r.items && r.items.length)).slice(0, 2))
-            pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, true);
+            pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp0.name, mp0.data, mp0.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey0 + '|' + r.name, true);
           if (tab !== 'home') return;
-          const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
-          if (tab !== 'home') return;
-          for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, false);
-        } catch (e) { feedFailLive(pend, 'csrow:' + ckey, title0, (e && e.message) || e); }
+          let pushed = false;
+          for (const mp of mps) {
+            const ckey = `cs:${p.name}|${mp.name}|${mp.data}|1`;
+            const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
+            if (tab !== 'home') return;
+            const nonEmpty = (rs || []).filter(r => r.items && r.items.length).slice(0, 2);
+            for (const r of nonEmpty) { pushed = true; pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, false); }
+            if (pushed) break;
+          }
+          if (!pushed) try { rows.querySelectorAll(`[data-pending="${CSS.escape(pend)}"]`).forEach(n => n.remove()); } catch {}
+        } catch (e) { feedFailLive(pend, 'csrow:' + ckey0, title0, (e && e.message) || e); }
       } else {
         const p = (S.hkProviders || []).find(x => x.id === f.id);
-        if (!p || !(p.catalogs || []).length) return;
-        const cat = p.catalogs[0], ckey = `hk:${p.id}|${cat.id}|1`;
-        const title = `${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`;
+        if (!p || !(p.catalogs || []).length) { try { rows.querySelectorAll(`[data-pending="${CSS.escape(pend)}"]`).forEach(n => n.remove()); } catch {} return; }
+        const cats = (p.catalogs || []).slice(0, 2), cat0 = cats[0], ckey0 = `hk:${p.id}|${cat0.id}|1`;
+        const title0 = `${esc(cat0.name)} <span class="mute">· ${esc(p.name)}</span>`;
         try {
-          const cached = cacheMap[ckey];
-          if (cached && cached.length) pushLive(title, cached, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, true);
+          const cached = cacheMap[ckey0];
+          if (cached && cached.length) pushLive(title0, cached, async (pg) => api('hk:catalog', p.id, cat0.id, pg), pend, 'hkrow:' + ckey0, true);
           if (tab !== 'home') return;
-          const items = await live(api('hk:catalog', p.id, cat.id, 1), 25000, p.name);
-          if (tab !== 'home') return;
-          pushLive(title, items, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, false);
-        } catch (e) { feedFailLive(pend, 'hkrow:' + ckey, title, (e && e.message) || e); }
+          let pushed = false;
+          for (const cat of cats) {
+            const ckey = `hk:${p.id}|${cat.id}|1`;
+            const title = `${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`;
+            const items = await live(api('hk:catalog', p.id, cat.id, 1), 25000, p.name);
+            if (tab !== 'home') return;
+            if (items && items.length) { pushed = true; pushLive(title, items, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, false); break; }
+          }
+          if (!pushed) try { rows.querySelectorAll(`[data-pending="${CSS.escape(pend)}"]`).forEach(n => n.remove()); } catch {}
+        } catch (e) { feedFailLive(pend, 'hkrow:' + ckey0, title0, (e && e.message) || e); }
       }
     })())]);
   } else {
@@ -575,8 +588,10 @@ async function viewHome() {
         await Promise.allSettled(defs.map(def => live(api('nuvio:catalog', def.id, 1), 25000, def.title).then(items => { if (items && items.length && tab === 'home') pushLive(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, items.map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })), 'nv:none', 'nvrow:' + def.id, false); }).catch(() => {})));
       } catch {}
     } else if (kind === 'cs') {
+      const normP = (s) => String(s || '').toLowerCase().replace(/provider$/i, '').replace(/[^a-z0-9]+/g, '');
+      const qn = normP(id);
       const p = csLiveFor(id) || (S.csProviders || []).find(x => x.name === id)
-        || (S.csProviders || []).find(x => { const ln = String(x.name || '').toLowerCase(), q = String(id || '').toLowerCase(); return ln && q && (ln.includes(q) || q.includes(ln)); });
+        || (S.csProviders || []).find(x => { const ln = normP(x.name); return ln && qn && (ln === qn || ln.includes(qn) || qn.includes(ln)); });
       if (p && p.hasMainPage) {
         const mps = (p.mainPage || []).slice(0, 3);
         const cacheMap = mps.length ? await api('cache:getMany', mps.map(mp => `cs:${p.name}|${mp.name}|${mp.data}|1`)).catch(() => ({})) : {};
@@ -589,11 +604,11 @@ async function viewHome() {
           try {
             const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
             if (tab !== 'home') return;
-            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), 'cs:' + id.toLowerCase(), 'csrow:' + ckey + '|' + r.name, false);
-          } catch (e) { if (!rows.querySelector('.row')) rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
+            for (const r of (rs || []).filter(r => r.items && r.items.length).slice(0, 2)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), 'cs:' + id.toLowerCase(), 'csrow:' + ckey + '|' + r.name, false);
+          } catch (e) { if (!rows.querySelector('.row')) rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm ghost" data-cfverify2="${esc(p.name)}">🌐 Verify</button> <button class="btn sm" data-retryeng="cs">Retry</button></div>`; bindCfVerify2(); }
         }));
       } else if (!p) {
-        const fail = csFailFor(id);
+        const fail = csFailFor(id) || (!S.csRunning && !S.csStarting ? S.csErr : '');
         rows.innerHTML = fail ? `<div class="empty err">Failed to load ${esc(id)}: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button> <button class="btn sm ghost" data-cfverify2="${esc(id)}">🌐 Verify</button></div>`
           : `<div class="empty">Loading ${esc(id)}…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
         bindCfVerify2();
@@ -651,8 +666,8 @@ function armPoll() {
       if (b && b.providers) S.hkProviders = b.providers;
       if (b && b.errors) S.hkErrors = b.errors;
       if (a && a.errors) S.csErrors = a.errors;
-      if (a) S.csRunning = !!a.running;
-      if (b) S.hkRunning = !!b.running;
+      if (a) { S.csRunning = !!a.running; S.csStarting = !!a.starting; if (a.err) S.csErr = a.err; }
+      if (b) { S.hkRunning = !!b.running; S.hkStarting = !!(b && b.starting); if (b.err) S.hkErr = b.err; }
       // An engine that died while on home must restart itself, not sit on
       // "not running" until the user navigates away and back.
       try {

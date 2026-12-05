@@ -1005,16 +1005,33 @@ async function _csStart() {
   csErr = ''; csBuf = '';
   let launchArgs = args;
   try {
+    const toJava = (s) => String(s || '').replace(/\\+/g, '/');
     const rawArgs = fs.readFileSync(args, 'utf8');
-    const cpMatch = rawArgs.match(/-cp\s*\r?\n\s*"([^"]+)"/);
+    const cpMatch = rawArgs.match(/-cp(?:\s+|\r?\n)+"([^"]+)"/);
+    const baseDir = path.dirname(args);
+    const libDir = path.join(baseDir, 'lib');
+    const list = [];
+    const seen = new Set();
     if (cpMatch) {
-      const entries = cpMatch[1].split(/[;:]/).map(s => s.trim()).filter(Boolean);
-      const baseDir = path.dirname(args);
-      const absCp = entries.map(e => path.isAbsolute(e) ? e : path.resolve(baseDir, e)).join(path.delimiter);
-      const normalized = rawArgs.replace(cpMatch[1], absCp);
+      for (const rawEntry of cpMatch[1].split(/[;:]/)) {
+        const clean = toJava(rawEntry.trim());
+        if (!clean) continue;
+        const abs = toJava(path.isAbsolute(clean) ? clean : path.resolve(baseDir, clean));
+        if (fs.existsSync(abs) && !seen.has(abs)) { seen.add(abs); list.push(abs); }
+      }
+    }
+    if (fs.existsSync(libDir)) {
+      for (const fn of fs.readdirSync(libDir).filter(f => f.endsWith('.jar'))) {
+        const abs = toJava(path.join(libDir, fn));
+        if (!seen.has(abs)) { seen.add(abs); list.push(abs); }
+      }
+    }
+    if (!list.length && fs.existsSync(libDir)) list.push(toJava(path.join(libDir, '*')));
+    if (list.length) {
       const runtimeArgs = path.join(dataDir(), 'cs-engine-runtime.args');
       fs.mkdirSync(dataDir(), { recursive: true });
-      fs.writeFileSync(runtimeArgs, normalized, 'utf8');
+      const content = `-Xmx1g\n-Djava.security.manager=allow\n-Djava.awt.headless=true\n-Dfile.encoding=UTF-8\n-cp\n"${list.join(path.delimiter)}"\ncom.lagradost.cloudstream3.desktop.bridge.LumenBridgeMain\n`;
+      fs.writeFileSync(runtimeArgs, content, 'utf8');
       launchArgs = runtimeArgs;
     }
   } catch {}
@@ -1031,7 +1048,7 @@ async function _csStart() {
     // Unexpected death (crash/OOM/killed) self-heals: restart a few times with backoff.
     if (csWant && code !== 0 && csRestarts < 3) { csRestarts++; setTimeout(() => { csStart().then(() => { csRestarts = 0; logInfo('CloudStream engine recovered (' + csProviders.length + ' providers)'); }).catch((e) => logErr('CloudStream restart failed:', e.message)); }, 10000 * csRestarts); }
   });
-  try { await csCall('ping', {}, 90000); } catch (e) { try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
+  try { await csCall('ping', {}, 90000); } catch (e) { csErr = csErr || e.message; try { p.kill(); } catch {} throw new Error('Engine failed to start: ' + (csErr.split('\n').filter(Boolean).slice(-3).join(' ') || e.message)); }
   const dir = path.join(dataDir(), 'cs3'); fs.mkdirSync(dir, { recursive: true });
   // Loads run SEQUENTIALLY: the file->live attribution below diffs the provider
   // list before/after each file's own load, which is only meaningful one file
@@ -1070,14 +1087,14 @@ function persistCsLive() {
     save();
   } catch {}
 }
-const csItem = (provider) => (t) => { const j = t.json || {}; return { id: j.url, name: j.name, poster: j.posterUrl, type: /movie/i.test(j.type || '') ? 'movie' : 'series', releaseInfo: provider, src: 'cs:' + provider }; };
+const csItem = (provider) => (t) => { const j = (t && t.json) || t || {}; return { id: j.url || j.id, name: j.name || j.title, poster: j.posterUrl || j.poster || j.image || '', type: /movie/i.test(j.type || '') ? 'movie' : 'series', releaseInfo: provider, src: 'cs:' + provider }; };
 handlers['cs:start'] = csStart;
 handlers['cs:stop'] = () => { csWant = false; if (csProc) csProc.kill(); return true; };
 handlers['cs:status'] = () => ({ running: !!csProc, starting: !!csStarting, providers: csProviders, errors: csLoadErrors.slice(-10), err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
 handlers['cs:search'] = async (provider, q, page) => (await csCall('search', { provider, query: q, page: Math.max(1, page || 1) })).map(csItem(provider));
 handlers['cs:main'] = async (provider, name, data, horiz, page) => {
   const k = `cs:${provider}|${name}|${data}|${page || 1}`;
-  try { const rs = (await csCall('main', { provider, page: page || 1, name, data, horizontalImages: !!horiz })).map(r => ({ name: r.name, items: r.list.map(csItem(provider)) })); catSet(k, rs); return rs; }
+  try { const rs = ((await csCall('main', { provider, page: page || 1, name, data, horizontalImages: !!horiz })) || []).map(r => ({ name: r.name, items: (r.list || []).map(csItem(provider)) })); catSet(k, rs); return rs; }
   catch (e) { const c = catGet(k); if (c) return c; throw e; }
 };
 handlers['cs:details'] = async (provider, url) => {
