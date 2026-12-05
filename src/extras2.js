@@ -62,15 +62,16 @@ const _h = views.home; views.home = async () => { await _h(); if (tab !== 'home'
 
 // Server-list playback also feeds resume / Discord (single-play wrappers miss it).
 const _pfl = playFromList; playFromList = async (...a) => {
-  const g0 = window.__playGen;
+  const genOpt = a[6];
+  const expectedGen = genOpt == null ? (window.__playGen || 0) + 1 : genOpt;
   const r = await _pfl(...a);
   try {
     const c = window.__playerCtx;
-    if (c && g0 === window.__playGen && c.gen === window.__playGen) {
-      ctx.s = c.servers[c.sidx]; ctx.t = c.title; ctx.url = vid.currentSrc || ctx.url; ctx.meta = c.meta;
+    if (c && expectedGen === window.__playGen && c.gen === window.__playGen && c.playing) {
+      ctx.s = c.playing; ctx.t = c.title; ctx.url = vid.currentSrc || (c.playing && c.playing.url) || ctx.url; ctx.meta = c.meta;
       api('rpc:set', { details: c.meta?.name || c.title, state: c.title, image: c.meta?.poster }).catch(() => {});
       const saved = LS.get(pk('pos'), {})[ctx.url];
-      if (saved && saved.pos > 20) { vid.currentTime = saved.pos; toast('Resumed at ' + fmt(saved.pos)); }
+      if (!a[7] && saved && saved.pos > 20) { vid.currentTime = saved.pos; toast('Resumed at ' + fmt(saved.pos)); }
     }
   } catch {}
   return r;

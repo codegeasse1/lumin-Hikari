@@ -2,8 +2,9 @@
 #player{--pg:rgba(14,16,24,.82);--pl:rgba(255,255,255,.10);--pt:cubic-bezier(.2,.8,.2,1)}
 #player #pui{background:linear-gradient(180deg,rgba(0,0,0,.74) 0,rgba(0,0,0,0) 22%,rgba(0,0,0,0) 56%,rgba(0,0,0,.88) 100%);transition:opacity .3s var(--pt)}
 
-/* Top bar (right padding clears the Windows min/max/close buttons) */
+/* Top bar (right padding clears the Windows min/max/close buttons; left padding on macOS clears traffic lights) */
 #player #pui .ptop{padding:16px 160px 14px 20px;gap:10px;align-items:center}
+.is-mac #player #pui .ptop{padding:16px 24px 14px 86px}
 #player #pui .ptop button{height:42px;border-radius:14px;background:#ffffff14;border:1px solid var(--pl);backdrop-filter:none;padding:0 16px;font-size:13.5px;font-weight:600;letter-spacing:.01em;color:#fff;transition:background .2s,transform .2s var(--pt)}
 #player #pui .ptop button:hover{background:#ffffff2a;transform:translateY(-1px)}
 #player #pui .ptop button:active{transform:scale(.97)}

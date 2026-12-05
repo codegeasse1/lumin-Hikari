@@ -1,0 +1,237 @@
+name: release
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            bundle_jre: true
+            targets: "nsis msi zip"
+          - arch: ia32
+            bundle_jre: false
+            targets: "nsis zip"
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install JS deps
+        run: npm install
+      - name: Bundle portable JRE (x64)
+        if: matrix.bundle_jre
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force jre | Out-Null
+          if (-not (Test-Path 'jre/bin/java.exe')) {
+            $url = 'https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jre/hotspot/normal/eclipse'
+            Invoke-WebRequest -Uri $url -OutFile jre.zip
+            $tmp = Join-Path $PWD 'jre-tmp'
+            if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+            New-Item -ItemType Directory -Force $tmp | Out-Null
+            Expand-Archive jre.zip $tmp
+            $inner = Get-ChildItem $tmp | Select-Object -First 1
+            Copy-Item (Join-Path $inner.FullName '*') jre/ -Recurse -Force
+            Remove-Item jre.zip -Force
+            Remove-Item $tmp -Recurse -Force
+          }
+          & jre/bin/java.exe -version
+      - name: Prebuild CloudStream engine
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path 'cs-engine/lumen-bridge.args') { Write-Host 'cs-engine already present, skipping'; exit 0 }
+          git clone --depth 1 --recurse-submodules https://github.com/errorcode26/cloudstream-desktop-unofficial cs-src
+          $bd = 'cs-src/desktop-app/src/main/kotlin/com/lagradost/cloudstream3/desktop/bridge'
+          New-Item -ItemType Directory -Force $bd | Out-Null
+          Copy-Item cloudstream-bridge/LumenBridgeMain.kt $bd/ -Force
+          $g = Get-Content cloudstream-bridge/bridge.gradle.kts.txt -Raw
+          if (-not (Select-String -Path cs-src/desktop-app/build.gradle.kts -Pattern 'writeBridgeArgs' -Quiet)) { Add-Content cs-src/desktop-app/build.gradle.kts $g }
+          Push-Location cs-src
+          .\gradlew.bat desktop-app:jar desktop-app:writeBridgeArgs
+          Pop-Location
+          $argsFile = 'cs-src/desktop-app/build/lumen-bridge.args'
+          $text = Get-Content $argsFile -Raw
+          $m = [regex]::Match($text, '-cp\s+"([^"]+)"')
+          if (-not $m.Success) { throw 'could not parse classpath from lumen-bridge.args' }
+          $jars = $m.Groups[1].Value -split ';'
+          New-Item -ItemType Directory -Force cs-engine/lib | Out-Null
+          $seen = @{}
+          $rel = @()
+          foreach ($j in $jars) {
+            $j = $j.Trim()
+            if (-not $j -or -not (Test-Path $j)) { continue }
+            if ((Test-Path $j -PathType Container) -and $j -match 'cs-src[\\/]desktop-app[\\/]build') { continue }
+            if (Test-Path $j -PathType Container) { continue }
+            $base = Split-Path $j -Leaf
+            if ($seen.ContainsKey($base)) { $n = $seen[$base] + 1; $seen[$base] = $n; $base = [IO.Path]::GetFileNameWithoutExtension($base) + "-$n" + [IO.Path]::GetExtension($base) }
+            else { $seen[$base] = 0 }
+            Copy-Item $j (Join-Path 'cs-engine/lib' $base) -Force
+            $rel += "lib/$base"
+          }
+          foreach ($bj in Get-ChildItem cs-src/desktop-app/build/libs/*.jar) {
+            if ($bj.Name -match 'sources|javadoc') { continue }
+            Copy-Item $bj.FullName (Join-Path 'cs-engine/lib' $bj.Name) -Force
+            $rel += "lib/$($bj.Name)"
+          }
+          $cp = $rel -join ';'
+          Set-Content cs-engine/lumen-bridge.args "-Xmx1g`n-Djava.security.manager=allow`n-Djava.awt.headless=true`n-Dfile.encoding=UTF-8`n-cp`n`"$cp`"`ncom.lagradost.cloudstream3.desktop.bridge.LumenBridgeMain`n" -Encoding Ascii
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $found = $false
+          foreach ($lj in Get-ChildItem cs-engine/lib/*.jar) {
+            try { $z = [IO.Compression.ZipFile]::OpenRead($lj.FullName); if ($z.Entries.FullName -contains 'com/lagradost/cloudstream3/desktop/bridge/LumenBridgeMain.class') { $found = $true }; $z.Dispose() } catch {}
+          }
+          if (-not $found) { throw 'cs-engine bundle is missing LumenBridgeMain.class' }
+          Remove-Item cs-src -Recurse -Force
+      - name: Build hikari-runner engine
+        working-directory: hikari-runner
+        run: .\gradlew.bat installDist
+      - name: Build Windows packages (${{ matrix.arch }})
+        run: npx electron-builder --win ${{ matrix.targets }} --${{ matrix.arch }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            dist/*.exe
+            dist/*.msi
+            dist/*.zip
+          if-no-files-found: error
+
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            jre_arch: x64
+          - arch: arm64
+            jre_arch: aarch64
+          - arch: armv7l
+            jre_arch: ""
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install JS deps
+        run: npm install
+      - name: Bundle portable JRE (${{ matrix.arch }})
+        if: matrix.jre_arch != ''
+        shell: bash
+        run: |
+          set -e
+          mkdir -p jre
+          curl -fSL -o jre.tar.gz "https://api.adoptium.net/v3/binary/latest/21/ga/linux/${{ matrix.jre_arch }}/jre/hotspot/normal/eclipse"
+          tar -xzf jre.tar.gz -C jre --strip-components=1
+          rm -f jre.tar.gz
+          chmod +x jre/bin/java
+          ls -la jre/bin/java
+      - name: Prebuild CloudStream & Hikari engines
+        shell: bash
+        run: bash scripts/prepare-engines.sh --skip-jre
+      - name: Build Linux packages (${{ matrix.arch }})
+        run: npx electron-builder --linux AppImage deb tar.gz --${{ matrix.arch }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  build-mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            jre_arch: x64
+          - arch: arm64
+            jre_arch: aarch64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install JS deps
+        run: npm install
+      - name: Bundle portable JRE (${{ matrix.arch }})
+        shell: bash
+        run: |
+          set -e
+          rm -rf jre jre-tmp
+          mkdir -p jre jre-tmp
+          curl -fSL -o jre.tar.gz "https://api.adoptium.net/v3/binary/latest/21/ga/mac/${{ matrix.jre_arch }}/jre/hotspot/normal/eclipse"
+          tar -xzf jre.tar.gz -C jre-tmp
+          HOME_DIR=$(find jre-tmp -maxdepth 3 -type d -name Home | head -n 1)
+          if [ -n "$HOME_DIR" ]; then cp -R "$HOME_DIR"/* jre/; else TOP=$(find jre-tmp -mindepth 1 -maxdepth 1 -type d | head -n 1); cp -R "$TOP"/* jre/; fi
+          rm -rf jre.tar.gz jre-tmp
+          chmod +x jre/bin/java
+          ls -la jre/bin/java
+      - name: Prebuild CloudStream & Hikari engines
+        shell: bash
+        run: bash scripts/prepare-engines.sh --skip-jre
+      - name: Build macOS packages (${{ matrix.arch }})
+        run: npx electron-builder --mac dmg zip --${{ matrix.arch }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-${{ matrix.arch }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-linux, build-mac]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="${{ github.ref_name }}"
+          shopt -s nullglob
+          FILES=(release-artifacts/lumin-Hikari-*)
+          if [ ${#FILES[@]} -eq 0 ]; then echo "No installers found"; exit 1; fi
+          gh release create "$TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --title "lumin-Hikari $TAG" --notes "Multi-platform builds (Windows x64/ia32, Linux x64/arm64/armv7l, macOS Intel x64 & Apple Silicon arm64) from $TAG." || \
+          gh release upload "$TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber

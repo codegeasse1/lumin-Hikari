@@ -237,34 +237,38 @@ async function enrichHero(item) {
 
 async function viewHome() {
   const v = $('#view');
-  // Fast path: this exact home view was parked when you left the tab → put it
-  // back instantly, no refetch. A screen that already shows rows is never
-  // auto-reloaded, so tab-switching is always instant.
+  // Fast path: this exact home view was parked when you left the tab or opened a title -> put it
+  // back instantly, no refetch. Only reload if a pending engine finished loading while away.
   if (homeAlive && homeAlive.key === homeKey() && homeAlive.holder) {
-    const stash = homeAlive; homeAlive = null;
-    v.onscroll = null;
-    v.innerHTML = '';
-    v.append(...stash.holder.childNodes);
-    v.scrollTop = stash.scroll || 0;
-    try { window.__heroRestart && window.__heroRestart(); } catch {}
-    armPoll();
-    return;
+    const pendCleared = homeAlive.hasPending && homeSig() !== homeAlive.sig;
+    if (!pendCleared) {
+      const stash = homeAlive; homeAlive = null;
+      v.onscroll = null;
+      v.innerHTML = '';
+      v.append(...stash.holder.childNodes);
+      v.scrollTop = stash.scroll || 0;
+      try { window.__heroRestart && window.__heroRestart(); } catch {}
+      armPoll();
+      return;
+    }
   }
   v.onscroll = null;
   try { clearInterval(homePoll); } catch {} homePoll = null;
-  // Pull fresh live-engine state every time (engines finish starting in the
-  // background, so "engine starting…" must clear on its own).
-  try { const st = await api('cs:status'); if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); if (st && st.errors) S.csErrors = st.errors; } catch {}
-  try { const st = await api('hk:status'); if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); if (st && st.errors) S.hkErrors = st.errors; } catch {}
-  // JVM engines boot async — kick any installed-but-down engine now so its
-  // catalogue rows fill in below instead of never appearing.
-  ensureEngines();
   const provs = installedProviders();
   const sel = selProv();
   const selName = sel === 'all' ? 'All' : ((provs.find(p => PKEY(p.kind, p.id) === sel) || {}).name || 'All');
   v.innerHTML = `<div class="homebar"><h1>Discover</h1><div style="display:flex;gap:8px;align-items:center"><button class="provpill" id="provpill"><span class="dot"></span>${esc(selName)} ▾</button><button class="provpill" id="cfglobe" title="Cloudflare check — if a provider shows empty / 403, tap 🌐, solve 'Verify you are human' in the window, close it, rows reload">🌐</button></div></div><div id="rows"><div class="empty">Loading…</div></div>`;
   $('#provpill').onclick = openProvDialog;
   $('#cfglobe').onclick = () => cfVerifyForHome();
+  // Pull fresh live-engine state in parallel without blocking cached paint.
+  await Promise.all([
+    api('cs:status').then(st => { if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); if (st && st.errors) S.csErrors = st.errors; }).catch(() => {}),
+    api('hk:status').then(st => { if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); if (st && st.errors) S.hkErrors = st.errors; }).catch(() => {}),
+  ]);
+  if (tab !== 'home') return;
+  // JVM engines boot async — kick any installed-but-down engine now so its
+  // catalogue rows fill in below instead of never appearing.
+  ensureEngines();
   const rows = $('#rows'); let html = '';
   const rowLoaders = [];
   const rowTitles = [];
@@ -285,14 +289,8 @@ async function viewHome() {
   const heroStart = () => { heroStop(); try { window.__heroT = setInterval(() => { if (tab !== 'home' || !$('#hfeat')) return heroStop(); paintHero(hi + 1); }, 15000); } catch {} };
   window.__heroRestart = heroStart; // stash-restore path re-arms rotation
   const heroStop = () => { try { clearInterval(window.__heroT); } catch {} window.__heroT = null; };
-  const paintHero = async (i) => {
-    if (!heroCands.length || tab !== 'home') return;
-    hi = (i + heroCands.length) % heroCands.length;
-    const item = heroCands[hi], el = $('#hfeat');
-    if (!el || !document.body.contains(el)) return;
-    const full = await heroMeta(item);
-    if (tab !== 'home' || heroCands[hi] !== item || !document.body.contains(el)) return;
-    const bg = (full && (full.meta.backdrop || (full.slides || [])[0])) || item.background || item.poster || '';
+  const applyHeroContent = (el, item, full) => {
+    const bg = (full && (full.meta.backdrop || (full.slides || [])[0])) || item.backdrop || item.background || item.poster || '';
     el.querySelector('.hbg').style.backgroundImage = bg ? `url('${bg}')` : 'none';
     const kind = (item.type || '').toLowerCase() === 'movie' ? 'Movie' : 'TV Show';
     const genres = (full && full.meta.genres) || [];
@@ -305,14 +303,31 @@ async function viewHome() {
     el.querySelector('.hbody').innerHTML = `<div class="hpills"><span class="hp type">${esc(kind)}</span></div><h1>${esc(item.name)}</h1>`
       + `<div class="hgenres">${esc([kind, ...genres.slice(0, 3)].join(' · '))}</div>`
       + (rate ? `<div class="hrates"><span class="rt ${rateSrc === 'IMDb' ? 'imdb' : 'tmdb'}">${rateSrc} ${rate}</span></div>` : '')
-      + `<p class="hdesc">${esc((full && full.meta.overview) || item.description || '')}</p>`
+      + `<p class="hdesc">${esc((full && full.meta.overview) || item.description || item.overview || '')}</p>`
       + (metaLine ? `<div class="hmeta2">${esc(metaLine)}</div>` : '')
       + `<div class="hbtns"><button class="hplay" id="hplay"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.6v12.8a1 1 0 0 0 1.5.86l10.4-6.4a1 1 0 0 0 0-1.72L9.5 4.74A1 1 0 0 0 8 5.6z"/></svg>Watch now</button><button class="hmore" id="hmore">${fav ? '✓' : '+'}</button><button class="hadd" id="hadd" title="Details"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/></svg></button></div>`
       + (stars ? `<div class="hstar">Starring ${esc(stars)}</div>` : '');
-    $('#hplay').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
+    $('#hplay').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, backdrop: bg || item.backdrop, base: item.base, src: item.src, tmdb: item.tmdb });
     $('#hmore').onclick = () => { toggleFav(item); const b = $('#hmore'); if (b) b.textContent = isFav(item) ? '✓' : '+'; toast(isFav(item) ? 'Added to My list' : 'Removed from My list'); };
-    $('#hadd').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, base: item.base, src: item.src });
+    $('#hadd').onclick = () => openDetail({ id: item.id, type: item.type, name: item.name, poster: item.poster, backdrop: bg || item.backdrop, base: item.base, src: item.src, tmdb: item.tmdb });
+  };
+  const paintHero = async (i) => {
+    if (!heroCands.length || tab !== 'home') return;
+    hi = (i + heroCands.length) % heroCands.length;
+    const item = heroCands[hi], el = $('#hfeat');
+    if (!el || !document.body.contains(el)) return;
+    // Paint immediately from item/cached metadata so hero is never blank while TMDB loads.
+    const cachedFull = item.__full || heroFullGet(item);
+    if (cachedFull) item.__full = cachedFull;
+    applyHeroContent(el, item, cachedFull);
     paintDots();
+    // Prefetch next slide quietly for instant transitions.
+    if (heroCands.length > 1) heroMeta(heroCands[(hi + 1) % heroCands.length]).catch(() => {});
+    if (cachedFull) return;
+    const full = await heroMeta(item);
+    if (full && tab === 'home' && heroCands[hi] === item && document.body.contains(el)) {
+      applyHeroContent(el, item, full);
+    }
   };
   const buildHero = () => {
     if (!heroCands.length || $('#hfeat') || tab !== 'home') return;
@@ -404,6 +419,7 @@ async function viewHome() {
   // back button — never an overlay, so picking a title just works).
   async function openShowAll(title, loader) {
     if (!loader) return;
+    if (tab === 'home') stashHome();
     if (tab !== 'showall') viewBackShow = tab;
     tab = 'showall';
     try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
@@ -453,14 +469,17 @@ async function viewHome() {
   const pushLive = (titleHtml, items, loader, pendKey, rowKey, cached) => {
     if (!(items && items.length) || tab !== 'home' || !document.body.contains(rows)) return;
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
+    // Remove initial "Loading…" placeholder once real rows exist.
+    try { const emp = rows.querySelector(':scope > .empty'); if (emp) emp.remove(); } catch {}
     const rk = rowKeyFor(rowKey);
     let btn = '';
     if (loader) { const idx = rowLoaders.length; rowLoaders.push(loader); rowTitles.push(titleHtml.replace(/<[^>]*>/g, '')); btn = `<button class="btn sm ghost" data-showall="${idx}">Show all</button>`; }
     const wrap = `${rowHead(titleHtml, btn)}<div class="row">${items.slice(0, 30).map(card).join('')}</div>`;
-    const ex = rows.querySelector(`[data-rowwrap="${rk}"]`);
-    if (ex) ex.innerHTML = wrap; else rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rk}" data-prow="${esc(pendKey)}">${wrap}</div>`);
+    let target = rows.querySelector(`[data-rowwrap="${rk}"]`);
+    if (target) target.innerHTML = wrap;
+    else { rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rk}" data-prow="${esc(pendKey)}">${wrap}</div>`); target = rows.lastElementChild; }
     heroSlide(items.find(x => x.background) || items[0]);
-    bindCards(rows); bindShowAll(rows); bindRetry(rows); bindNav(rows); bindCfVerify(rows);
+    if (target) { bindCards(target); bindShowAll(target); bindRetry(target); bindNav(target); bindCfVerify(target); }
   };
   const cfNameOfPend = (pendKey) => { try { const p = String(pendKey || '').split(':'); return p.length > 1 ? p.slice(1).join(':') : ''; } catch { return ''; } };
   const feedFailLive = (pendKey, rowKey, titleHtml, msg) => {
@@ -469,29 +488,46 @@ async function viewHome() {
     if (rows.querySelector(`[data-prow="${CSS.escape(pendKey)}"]`)) return; // already showing something (cache) for this provider
     const cfN = cfNameOfPend(pendKey) || String(titleHtml || '').replace(/<[^>]*>/g, '').trim().split(/\s+/).pop();
     rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span>${cfN ? `<button class="btn sm ghost" data-cfverify="${esc(cfN)}" title="Cloudflare check for ${esc(cfN)}">🌐 Verify</button>` : ''}<button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}<br><small>Cloudflare? Tap 🌐 Verify, solve, close the window.</small></div></div>`);
-    bindRetry(rows); bindCfVerify(rows);
+    const target = rows.lastElementChild;
+    if (target) { bindRetry(target); bindCfVerify(target); }
   };
   // Never let one provider hang the home screen: 25s cap each, all in parallel.
   const live = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' timed out')), ms))]);
   if (sel === 'all' || multiOn()) {
-    // Stremio: paint last session's rows instantly, refresh live behind.
-    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
-      const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
-      try { const cached = await api('cache:get', stKey(a, c)).catch(() => null); if (cached && cached.metas && cached.metas.length) pushLive(title, mapStrem(a, c, cached), stLoader(a, c), 'st:none', rk, true); } catch {}
-      if (tab !== 'home') return;
-    }
-    html += pendingEngineHtml(); rows.innerHTML = html; bindShowAll(rows); bindRetry(rows); bindCfVerify(rows);
-    // Stremio live refresh (cache already on screen).
-    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) {
-      const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`, rk = 'strow:' + stKey(a, c);
-      live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => { if (items && items.length) pushLive(title, items, stLoader(a, c), 'st:none', rk, false); }).catch(() => {});
-    }
-    // Engine rows: cached instantly, live in parallel with a hard cap each.
-    // One slow/dead provider can no longer stall the rest.
+    const stCats = [];
+    for (const a of strem) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 4)) stCats.push({ a, c, key: stKey(a, c) });
     const feed = orderedFeed();
-    await Promise.allSettled(feed.map((f) => (async () => {
-      // Pend key uses the INSTALLED plugin name so a live row clears the
-      // matching "starting" placeholder even when names differ.
+    const engCacheKeys = [];
+    for (const f of feed) {
+      if (f.kind === 'cs') {
+        const p = (S.csProviders || []).find(x => x.name === f.id);
+        if (p && p.hasMainPage && (p.mainPage || []).length) engCacheKeys.push(`cs:${p.name}|${p.mainPage[0].name}|${p.mainPage[0].data}|1`);
+      } else {
+        const p = (S.hkProviders || []).find(x => x.id === f.id);
+        if (p && (p.catalogs || []).length) engCacheKeys.push(`hk:${p.id}|${p.catalogs[0].id}|1`);
+      }
+    }
+    const allKeys = [...stCats.map(x => x.key), ...engCacheKeys];
+    const cacheMap = allKeys.length ? await api('cache:getMany', allKeys).catch(() => ({})) : {};
+    if (tab !== 'home') return;
+    // Paint ALL cached rows synchronously in one pass before network calls start.
+    const pendHtml = pendingEngineHtml();
+    rows.innerHTML = pendHtml || '<div class="empty">Loading…</div>';
+    if (pendHtml) { bindShowAll(rows); bindRetry(rows); bindCfVerify(rows); }
+    for (const { a, c, key } of stCats) {
+      const cached = cacheMap[key];
+      if (cached && cached.metas && cached.metas.length) {
+        const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`;
+        pushLive(title, mapStrem(a, c, cached), stLoader(a, c), 'st:none', 'strow:' + key, true);
+      }
+    }
+    // Stremio live refresh in parallel (cache already on screen).
+    const stJobs = stCats.map(({ a, c, key }) => {
+      const title = `${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)} ${esc(c.type)}</span>`;
+      return live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => { if (items && items.length) pushLive(title, items, stLoader(a, c), 'st:none', 'strow:' + key, false); }).catch(() => {});
+    });
+    // Engine rows: cached painted immediately, live in parallel with a hard cap each.
+    await Promise.allSettled([...stJobs, ...feed.map((f) => (async () => {
       const pend = (f.kind === 'cs' ? 'cs:' : 'hk:') + String(f.kind === 'cs' ? csInstalledFor(f.id) : (hkInstalledFor(f.id) || f.id)).toLowerCase();
       if (f.kind === 'cs') {
         const p = (S.csProviders || []).find(x => x.name === f.id);
@@ -499,10 +535,9 @@ async function viewHome() {
         const mp = p.mainPage[0], ckey = `cs:${p.name}|${mp.name}|${mp.data}|1`;
         const title0 = `${esc(p.name)}`;
         try {
-          try { const cached = await api('cache:get', ckey).catch(() => null);
-            for (const r of ((cached || []).filter(r => r.items && r.items.length)).slice(0, 2))
-              pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, true);
-          } catch {}
+          const cached = cacheMap[ckey];
+          if (cached) for (const r of (cached.filter(r => r.items && r.items.length)).slice(0, 2))
+            pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), pend, 'csrow:' + ckey + '|' + r.name, true);
           if (tab !== 'home') return;
           const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
           if (tab !== 'home') return;
@@ -514,54 +549,55 @@ async function viewHome() {
         const cat = p.catalogs[0], ckey = `hk:${p.id}|${cat.id}|1`;
         const title = `${esc(cat.name)} <span class="mute">· ${esc(p.name)}</span>`;
         try {
-          try { const cached = await api('cache:get', ckey).catch(() => null);
-            if (cached && cached.length) pushLive(title, cached, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, true);
-          } catch {}
+          const cached = cacheMap[ckey];
+          if (cached && cached.length) pushLive(title, cached, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, true);
           if (tab !== 'home') return;
           const items = await live(api('hk:catalog', p.id, cat.id, 1), 25000, p.name);
           if (tab !== 'home') return;
           pushLive(title, items, async (pg) => api('hk:catalog', p.id, cat.id, pg), pend, 'hkrow:' + ckey, false);
         } catch (e) { feedFailLive(pend, 'hkrow:' + ckey, title, (e && e.message) || e); }
       }
-    })()));
+    })())]);
   } else {
     const { kind, id } = PSPLIT(sel);
     if (kind === 'st') {
       const a = (S.addons || []).find(x => x.base === id);
-      if (a) for (const c of (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 6)) {
-        try { const items = await stLoader(a, c)(1); if (!items.length) continue;
-          push(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c)); showHero(); } catch {}
-        if (tab !== 'home') return;
-      }
+      const cats = a ? (a.manifest.catalogs || []).filter(c => !(c.extra || []).some(e => e.isRequired)).slice(0, 6) : [];
+      const cacheMap = cats.length ? await api('cache:getMany', cats.map(c => stKey(a, c))).catch(() => ({})) : {};
+      for (const c of cats) { const cached = cacheMap[stKey(a, c)]; if (cached && cached.metas && cached.metas.length) pushLive(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, mapStrem(a, c, cached), stLoader(a, c), 'st:none', 'strow:' + stKey(a, c), true); }
+      await Promise.allSettled(cats.map(c => live(stLoader(a, c)(1), 25000, a.manifest.name).then(items => { if (items && items.length && tab === 'home') pushLive(`${esc(c.name || c.id)} <span class="mute">· ${esc(a.manifest.name)}</span>`, items, stLoader(a, c), 'st:none', 'strow:' + stKey(a, c), false); }).catch(() => {})));
     } else if (kind === 'nv') {
-      // Nuvio providers get TMDB catalogue shelves (like Hikari Android); streams resolve via the scrapers.
       const prov = installedProviders().find(p => PKEY(p.kind, p.id) === sel);
       try {
-        const defs = await api('nuvio:rows');
-        for (const def of (defs || []).slice(0, 6)) {
-          try { const items = await api('nuvio:catalog', def.id, 1); if (!items.length) continue;
-            push(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, items.map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' }))); showHero(); } catch {}
-          if (tab !== 'home') return;
-        }
+        const defs = (await api('nuvio:rows') || []).slice(0, 6);
+        const cacheMap = defs.length ? await api('cache:getMany', defs.map(d => `nv:${d.id}|1`)).catch(() => ({})) : {};
+        for (const def of defs) { const cached = cacheMap[`nv:${def.id}|1`]; if (cached && cached.length) pushLive(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, cached.map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })), 'nv:none', 'nvrow:' + def.id, true); }
+        await Promise.allSettled(defs.map(def => live(api('nuvio:catalog', def.id, 1), 25000, def.title).then(items => { if (items && items.length && tab === 'home') pushLive(`${esc(def.title)} <span class="mute">· ${esc((prov && prov.name) || 'Nuvio')}</span>`, items.map(m => ({ ...m, src: 'nuvio:row' })), async (pg) => (await api('nuvio:catalog', def.id, pg)).map(m => ({ ...m, src: 'nuvio:row' })), 'nv:none', 'nvrow:' + def.id, false); }).catch(() => {})));
       } catch {}
     } else if (kind === 'cs') {
-      // Installed name ("IdlixProvider") often differs from live name ("Idlix"):
-      // resolve via live mapping + fuzzy match, never exact-only.
       const p = csLiveFor(id) || (S.csProviders || []).find(x => x.name === id)
         || (S.csProviders || []).find(x => { const ln = String(x.name || '').toLowerCase(), q = String(id || '').toLowerCase(); return ln && q && (ln.includes(q) || q.includes(ln)); });
       if (p && p.hasMainPage) {
-        for (const mp of (p.mainPage || []).slice(0, 3)) {
-          try { const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
-            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) push(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || [])); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
-          if (tab !== 'home') return;
+        const mps = (p.mainPage || []).slice(0, 3);
+        const cacheMap = mps.length ? await api('cache:getMany', mps.map(mp => `cs:${p.name}|${mp.name}|${mp.data}|1`)).catch(() => ({})) : {};
+        for (const mp of mps) {
+          const ckey = `cs:${p.name}|${mp.name}|${mp.data}|1`, cached = cacheMap[ckey];
+          if (cached) for (const r of (cached.filter(r => r.items && r.items.length)).slice(0, 2)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), 'cs:' + id.toLowerCase(), 'csrow:' + ckey + '|' + r.name, true);
         }
+        await Promise.allSettled(mps.map(async mp => {
+          const ckey = `cs:${p.name}|${mp.name}|${mp.data}|1`;
+          try {
+            const rs = await live(api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages), 25000, p.name);
+            if (tab !== 'home') return;
+            for (const r of (rs || []).filter(r => r.items.length).slice(0, 2)) pushLive(`${esc(r.name)} <span class="mute">· ${esc(p.name)}</span>`, r.items, async (pg) => (await api('cs:main', p.name, mp.name, mp.data, mp.horizontalImages, pg)).flatMap(x => x.items || []), 'cs:' + id.toLowerCase(), 'csrow:' + ckey + '|' + r.name, false);
+          } catch (e) { if (!rows.querySelector('.row')) rows.innerHTML = `<div class="empty">Couldn't load ${esc(p.name)}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`; }
+        }));
       } else if (!p) {
         const fail = csFailFor(id);
         rows.innerHTML = fail ? `<div class="empty err">Failed to load ${esc(id)}: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button> <button class="btn sm ghost" data-cfverify2="${esc(id)}">🌐 Verify</button></div>`
           : `<div class="empty">Loading ${esc(id)}…</div><div style="text-align:center"><button class="btn sm" data-retryeng="cs">Retry</button></div>`;
         bindCfVerify2();
       } else {
-        // Live but no home rows: usually search-only or Cloudflare-blocked main page.
         rows.innerHTML = `<div class="empty">${esc(p.name)} is installed and live, but has no home catalogue rows.<br><small>Try Search above, or tap 🌐 Verify if the site shows a Cloudflare check.</small></div><div style="text-align:center"><button class="btn sm ghost" data-cfverify2="${esc(p.name)}">🌐 Verify ${esc(p.name)}</button> <button class="btn sm" data-retryeng="cs">Retry</button></div>`;
         bindCfVerify2();
       }
@@ -570,10 +606,16 @@ async function viewHome() {
       const liveP = liveList[0] || (S.hkProviders || []).find(x => x.id === id) || (S.hkProviders || []).find(x => x.name === id)
         || (S.hkProviders || []).find(x => { const q = String(id || '').toLowerCase(), a = String(x.name || '').toLowerCase(), b = String(x.id || '').toLowerCase(); return (a && (a.includes(q) || q.includes(a))) || (b && (b.includes(q) || q.includes(b))); });
       if (liveP) {
-        for (const cat of (liveP.catalogs || []).slice(0, 6)) {
-          try { push(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, await live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name), async (pg) => api('hk:catalog', liveP.id, cat.id, pg)); } catch (e) { rows.innerHTML = `<div class="empty">Couldn't load ${esc(liveP.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`; }
-          if (tab !== 'home') return;
-        }
+        const cats = (liveP.catalogs || []).slice(0, 6);
+        const cacheMap = cats.length ? await api('cache:getMany', cats.map(cat => `hk:${liveP.id}|${cat.id}|1`)).catch(() => ({})) : {};
+        for (const cat of cats) { const ckey = `hk:${liveP.id}|${cat.id}|1`, cached = cacheMap[ckey]; if (cached && cached.length) pushLive(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, cached, async (pg) => api('hk:catalog', liveP.id, cat.id, pg), 'hk:' + id.toLowerCase(), 'hkrow:' + ckey, true); }
+        await Promise.allSettled(cats.map(async cat => {
+          const ckey = `hk:${liveP.id}|${cat.id}|1`;
+          try {
+            const items = await live(api('hk:catalog', liveP.id, cat.id, 1), 25000, liveP.name);
+            if (tab === 'home' && items && items.length) pushLive(`${esc(cat.name)} <span class="mute">· ${esc(liveP.name)}</span>`, items, async (pg) => api('hk:catalog', liveP.id, cat.id, pg), 'hk:' + id.toLowerCase(), 'hkrow:' + ckey, false);
+          } catch (e) { if (!rows.querySelector('.row')) rows.innerHTML = `<div class="empty">Couldn't load ${esc(liveP.name)}: ${esc(String((e && e.message) || e).slice(0, 180))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`; }
+        }));
       } else {
         const fail = hkFailFor(id);
         rows.innerHTML = fail ? `<div class="empty err">Failed to load ${esc(id)}: ${esc(String(fail).slice(0, 300))}</div><div style="text-align:center"><button class="btn sm" data-retryeng="hk">Retry</button></div>`
@@ -586,7 +628,7 @@ async function viewHome() {
   }
   showHero();
   bindRetry(rows);
-  if (!html && !rows.querySelector('[data-rowwrap]')) {
+  if (!rows.querySelector('[data-rowwrap], [data-retryeng], [data-cfverify2]')) {
     if (sel !== 'all' && !multiOn()) {
       const { id } = PSPLIT(sel);
       rows.innerHTML = `<div class="empty">${esc(id)} returned no home rows.<br><small>Search-only provider, or Cloudflare-blocked main page.<br>Try Search, or tap 🌐 Verify next to the provider, solve, close the window.</small></div>`;
@@ -796,30 +838,42 @@ const effPref = (servers, meta) => {
   return originPref(meta);
 };
 
+const detailPageCache = new Map();
 async function openDetail(m) {
   try { $('#modal').hidden = true; } catch {}
+  if (tab === 'home') stashHome();
   if (tab !== 'detail' && tab !== 'servers' && tab !== 'showall') viewBack = tab;
   tab = 'detail';
   try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {}
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === 'home'));
   const v = $('#view'); v.scrollTop = 0;
-  v.innerHTML = '<div class="dpage"><div class="dx-skel"><div class="sk a"></div><div class="sk b"></div><div class="sk c"></div><div class="sk d"></div></div></div>';
+  const dck = `${m.src || ''}|${m.type || ''}|${m.id || ''}|${m.base || ''}`;
+  const dCached = detailPageCache.get(dck);
+  const useCache = dCached && (Date.now() - dCached.ts < 10 * 60 * 1000);
+  if (!useCache) {
+    v.innerHTML = '<div class="dpage"><div class="dx-skel"><div class="sk a"></div><div class="sk b"></div><div class="sk c"></div><div class="sk d"></div></div></div>';
+  } else {
+    v.innerHTML = '<div class="dpage"></div>';
+  }
   try {
     let meta = m, eps = [];
     const fromRec = m.src === 'tmdb:rec';
     const isCS = !fromRec && !!(m.src && m.src.startsWith('cs:')), isHK = !fromRec && !!(m.src && m.src.startsWith('hk:'));
     const isTMDB = !fromRec && !isCS && !isHK && !!(m.tmdb || (m.src && String(m.src).startsWith('tmdb:')) || /^tmdb:\d+/.test(String(m.id || '')));
     const prov = isCS ? m.src.slice(3) : isHK ? m.src.slice(3) : null;
-    if (fromRec || isTMDB) {
+    let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null, fullSrc = '', curSn = 1, videos = [], networks = [];
+    if (useCache) {
+      ({ meta, eps, tinfo, cast, studios, stills, trailer, shots, slides, recs, facts, fullSrc, curSn, videos, networks } = dCached.data);
+    } else if (fromRec || isTMDB) {
       const tid = isTMDB ? Number(m.tmdb || (m.src ? String(m.src).split(':')[1] : null) || String(m.id || '').split(':')[1]) : null;
       const full = fromRec
         ? await api('tmdb:full', m.id, m.type === 'movie' ? 'movie' : 'series')
-        : await api('meta:full', m.name, m.type === 'movie' ? 'movie' : 'series', m.year, null, tid);
+        : (heroFullGet(m) || await api('meta:full', m.name, m.type === 'movie' ? 'movie' : 'series', m.year, null, tid));
+      if (full && !fromRec && !heroFullGet(m)) heroFullSet(m, full);
       meta = { ...m, src: isTMDB ? ('tmdb:' + (tid || full.id)) : m.src, poster: m.poster || full.meta.poster, backdrop: full.meta.backdrop || m.backdrop || m.poster,
         description: full.meta.overview, year: full.meta.year || m.year, genres: full.meta.genres, runtime: fmtMin(full.meta.runtime),
-        rating: full.meta.rating, release: full.meta.release };
-      var recCast = full.cast, recStudios = full.studios, recTrailer = full.trailer, recShots = full.shots, recSlides = full.slides, recRecs = full.recs, recFacts = full.facts, recRating = full.meta.rating, recVideos = full.videos, recNets = full.networks;
-      // Nuvio-row series: build the episode list from season 1 so streams resolve per episode.
+        rating: full.meta.rating, release: full.meta.release, tmdb: tid || full.id || m.tmdb };
+      cast = full.cast; studios = full.studios; trailer = full.trailer; shots = full.shots; slides = full.slides; recs = full.recs; facts = full.facts; videos = full.videos || []; networks = full.networks || []; tinfo = { id: tid || full.id || m.id, rating: full.meta.rating };
       if (isTMDB && meta.type !== 'movie') {
         const sid = tid || full.id;
         try {
@@ -828,41 +882,41 @@ async function openDetail(m) {
         } catch {}
         if (!eps.length) eps = [{ id: `tmdb:${sid}:1:1`, title: meta.name }];
       }
-    }
-    else if (isCS) { const d = await api('cs:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
-    else if (isHK) { const d = await api('hk:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
-    else if (m.src) eps = await api('hikari:episodes', m.src, m.id);
-    else {
-      // Stremio catalogue item. If the addon's own meta endpoint fails
-      // (404, offline), fall back to TMDB/Cinemeta enrichment so the click
-      // ALWAYS opens a usable detail page instead of doing nothing.
-      try {
-        const j = await api('stremio:meta', m.base, m.type || 'movie', m.id);
-        meta = { ...m, type: m.type || 'movie', ...j.meta };
-        eps = (meta.videos || []).filter(v => v.season !== 0).map(v => ({ id: v.id, title: `S${v.season}E${v.episode}${v.title || v.name ? ' · ' + (v.title || v.name) : ''}` }));
-      } catch (e) {
-        meta = { ...m, type: m.type || (/:\d+:\d+$/.test(String(m.id || '')) ? 'series' : 'movie') };
-        eps = [];
-      }
-      if (!eps.length && meta.type !== 'movie') eps = [{ id: m.id, title: meta.name || m.name || 'Play' }];
-    }
-    // TMDB enrichment (built-in key, no user key needed): credits, trailer, backdrops, recommendations, facts.
-    let tinfo = null, cast = [], studios = [], stills = {}, trailer = null, shots = [], slides = [], recs = [], facts = null, fullSrc = '', curSn = 1, videos = [], networks = [];
-    if (typeof recCast !== 'undefined') { cast = recCast; studios = recStudios; trailer = recTrailer; shots = recShots; slides = recSlides; recs = recRecs; facts = recFacts; videos = recVideos || []; networks = recNets || []; tinfo = { id: m.id, rating: recRating }; }
-    else {
-      // One unified call: TMDB when a working key exists, otherwise IMDb-suggest -> Cinemeta,
-      // so every movie/series from every extension gets cast, trailer, backdrops, facts.
-      try {
-        const imdb = meta.imdbId || meta.imdb_id || (/^tt\d+$/i.test(m.id || '') ? m.id : null) || (/^tt\d+$/i.test(meta.id || '') ? meta.id : null);
-        const full = await api('meta:full', meta.name, meta.type === 'movie' ? 'movie' : 'series', meta.year, imdb);
-        fullSrc = full.src; tinfo = { id: full.id, rating: full.meta.rating, imdbId: full.imdbId };
+    } else {
+      // Run provider details AND TMDB/Cinemeta enrichment IN PARALLEL instead of waterfalling.
+      const imdbGuess = m.imdbId || m.imdb_id || (/^tt\d+$/i.test(m.id || '') ? m.id : null);
+      const cachedFull = heroFullGet(m);
+      const fullP = cachedFull
+        ? Promise.resolve(cachedFull)
+        : api('meta:full', m.name, m.type === 'movie' ? 'movie' : 'series', m.year, imdbGuess).catch(() => null);
+      const provP = (async () => {
+        if (isCS) { const d = await api('cs:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
+        else if (isHK) { const d = await api('hk:details', prov, m.id); meta = { ...m, ...d.meta }; eps = (d.eps || []).map(e => ({ ...e, pid: prov })); }
+        else if (m.src) eps = await api('hikari:episodes', m.src, m.id);
+        else {
+          try {
+            const j = await api('stremio:meta', m.base, m.type || 'movie', m.id);
+            meta = { ...m, type: m.type || 'movie', ...j.meta };
+            eps = (meta.videos || []).filter(v => v.season !== 0).map(v => ({ id: v.id, title: `S${v.season}E${v.episode}${v.title || v.name ? ' · ' + (v.title || v.name) : ''}` }));
+          } catch (e) {
+            meta = { ...m, type: m.type || (/:\d+:\d+$/.test(String(m.id || '')) ? 'series' : 'movie') };
+            eps = [];
+          }
+          if (!eps.length && meta.type !== 'movie') eps = [{ id: m.id, title: meta.name || m.name || 'Play' }];
+        }
+      })();
+      const [, full] = await Promise.all([provP, fullP]);
+      if (full) {
+        if (!cachedFull) heroFullSet(m, full);
+        fullSrc = full.src; tinfo = { id: full.id, rating: full.meta.rating, imdbId: full.imdbId || imdbGuess };
+        if (full.imdbId && !meta.imdbId) meta.imdbId = full.imdbId;
+        if (fullSrc === 'tmdb' && full.id && !meta.tmdb) meta.tmdb = full.id;
         if (!meta.poster || !meta.backdrop) meta = { ...meta, poster: meta.poster || full.meta.poster, backdrop: meta.backdrop || full.meta.backdrop };
         cast = full.cast; studios = full.studios; trailer = full.trailer; shots = full.shots; slides = full.slides; recs = full.recs; facts = full.facts; videos = full.videos || []; networks = full.networks || [];
-        if (full.meta.rating) tinfo.rating = full.meta.rating;
         if (!meta.description && full.meta.overview) meta = { ...meta, description: full.meta.overview };
         if (!meta.runtime && full.meta.runtime) meta = { ...meta, runtime: fmtMin(full.meta.runtime) };
         if (meta.type !== 'movie' && full.seasonStills) for (const s of full.seasonStills) { if (s.still) stills['s' + (s.season || '?') + 'e' + s.n] = s; }
-      } catch {}
+      }
       if (meta.type !== 'movie' && eps.length) {
         let sn = 1; const first = eps[0].id || '';
         const hm = String(first).match(/^(\d+):\d+:/); if (hm) sn = +hm[1];
@@ -873,6 +927,10 @@ async function openDetail(m) {
           else if (tinfo && tinfo.imdbId) { for (const e of await api('meta:season', null, sn, null, tinfo.imdbId)) stills[e.n] = e; }
         } catch {}
       }
+    }
+    if (!useCache && meta && meta.name) {
+      detailPageCache.set(dck, { ts: Date.now(), data: { meta, eps, tinfo, cast, studios, stills, trailer, shots, slides, recs, facts, fullSrc, curSn, videos, networks } });
+      if (detailPageCache.size > 60) detailPageCache.delete(detailPageCache.keys().next().value);
     }
     // TMDB stills win: provider art is often the same poster on every episode.
     const stillFor = (e, i) => { const n = epNumOf(e, i); return (stills[n] && stills[n].still) || (stills['s' + curSn + 'e' + n] && stills['s' + curSn + 'e' + n].still) || e.image || meta.backdrop || meta.poster || ''; };
@@ -996,7 +1054,8 @@ async function openDetail(m) {
       applyEps();
       $('#watch').onclick = () => openServers(meta, eps, 0);
     } else {
-      $('#watch').onclick = () => openServers(meta, [{ id: meta.type === 'movie' && isHK ? null : m.id, title: meta.name }], 0);
+      const singleEps = eps.length ? eps : [{ id: meta.type === 'movie' && isHK ? null : m.id, title: meta.name }];
+      $('#watch').onclick = () => openServers(meta, singleEps, 0);
     }
   } catch (e) { const pg = $('.dpage'); if (pg) pg.innerHTML = `<div class="empty">${esc(e.message)}</div><div style="text-align:center"><button class="btn" onclick="void 0" id="derrback">← Back</button></div>`; const bb = $('#derrback'); if (bb) bb.onclick = () => views.home(); }
 }
@@ -1006,92 +1065,265 @@ async function openDetail(m) {
 // extension (same title → best match → same episode number), so Play on one
 // extension shows servers from ALL installed extensions.
 async function collectServers(meta, id, onOne, ep, gen) {
-  const type = meta.type === 'movie' ? 'movie' : 'series';
+  const type = /movie/i.test(meta.type || '') ? 'movie' : 'series';
   const isCS = !!(meta.src && meta.src.startsWith('cs:')), isHK = !!(meta.src && meta.src.startsWith('hk:'));
   const prov = isCS ? meta.src.slice(3) : isHK ? meta.src.slice(3) : null;
   const out = [], seenU = new Set();
   const key = (r) => r.url || r.externalUrl || ('tor:' + (r.infoHash || '') + ':' + (r.fileIdx || 0));
+  const dedupKey = (r) => `${srcOf(r).toLowerCase()}|${key(r)}`;
   const errs = [];
   const snap = () => { const s = [...out]; s.errors = [...errs]; return s; };
   const tag = (engine) => (rows) => {
     if (gen != null && gen !== window.__playGen) return; // stale race — drop
-    const list = ((rows || []).filter(Boolean) || []).map(r => ({ ...r, engine: r.engine || engine })).filter(r => !r.error && key(r) && !seenU.has(key(r)));
-    list.forEach(r => seenU.add(key(r)));
+    const list = ((rows || []).filter(Boolean) || []).map(r => ({ ...r, engine: r.engine || engine })).filter(r => !r.error && key(r) && !seenU.has(dedupKey(r)));
+    list.forEach(r => seenU.add(dedupKey(r)));
     out.push(...list);
     try { onOne && onOne(snap()); } catch {}
   };
+  // Always sync live engine status so recently-loaded CS/HK providers are never missed.
+  await Promise.all([
+    api('cs:status').then(st => { if (st && st.providers) S.csProviders = st.providers; S.csRunning = !!(st && st.running); S.csStarting = !!(st && st.starting); }).catch(() => {}),
+    api('hk:status').then(st => { if (st && st.providers) S.hkProviders = st.providers; S.hkRunning = !!(st && st.running); S.hkStarting = !!(st && st.starting); }).catch(() => {}),
+  ]);
   const jobs = [];
   const add = (engine, label, p) => jobs.push(Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after 45s')), 45000))]).then(tag(engine)).catch((e) => { errs.push(label + ': ' + String((e && e.message) || e).slice(0, 140)); }));
-  const q = meta.name || '';
+  const q = String(meta.name || '').trim();
+  const normQ = (s) => String(s || '').toLowerCase().replace(/\(\d{4}\)/g, ' ').replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+  const qNorm = normQ(q);
+  const rankMatches = (items) => {
+    if (!items || !items.length) return [];
+    const scored = items.map((x, idx) => {
+      const xn = normQ(x.name || x.title);
+      let sc = 9;
+      if (!xn || !qNorm) sc = 9;
+      else if (xn === qNorm) sc = 0;
+      else if (xn.startsWith(qNorm) || qNorm.startsWith(xn)) sc = 1;
+      else if (xn.includes(qNorm) || qNorm.includes(xn)) sc = 2;
+      else {
+        const qt = qNorm.split(' ').filter(Boolean), xt = new Set(xn.split(' ').filter(Boolean));
+        const hit = qt.filter(w => xt.has(w)).length;
+        if (hit && hit >= Math.ceil(qt.length * 0.6)) sc = 3;
+      }
+      return { x, sc, idx };
+    });
+    scored.sort((a, b) => (a.sc - b.sc) || (a.idx - b.idx));
+    return scored.slice(0, 2).map(s => s.x);
+  };
+  const altQ = q.replace(/\s*\(\d{4}\)\s*$/, '').split(/[:\-–—]/)[0].trim();
+  const searchWithFallback = async (fn) => {
+    let res = await fn(q).catch(() => []);
+    if ((!res || !res.length) && altQ && altQ.length >= 2 && altQ !== q) res = await fn(altQ).catch(() => []);
+    return res || [];
+  };
   const seOf = (t, raw) => { const m = String(t || '').match(/S(\d+)\s*E(\d+)/i) || String(raw || '').match(/:(\d+):[^:]*$/); return m ? [(m[1] !== undefined && m[2] !== undefined) ? +m[1] : 1, m[2] !== undefined ? +m[2] : +m[1]] : [1, null]; };
   const [curSn, curEn] = seOf(ep && ep.title, (ep && ep.id) || id);
-  const bestOf = (items) => { if (!items || !items.length) return null; const n = q.toLowerCase(); return items.find(x => String(x.name || '').toLowerCase() === n) || items.find(x => String(x.name || '').toLowerCase().includes(n)) || items[0]; };
-  const matchEpNo = (list, no) => { if (no == null) return (list || [])[0] || null; return (list || []).find(e => { const m = String(e.title || '').match(/S\d+\s*E(\d+)/i); if (m && +m[1] === no) return true; const m2 = String(e.id || '').match(/:(\d+):[^:]*$/); return m2 && +m2[1] === no; }) || null; };
+  const matchEpNo = (list, sn, en) => {
+    const arr = list || [];
+    if (!arr.length) return null;
+    if (en == null) return arr[0];
+    // 1. Exact Season + Episode match
+    const exact = arr.find(e => {
+      const m = String(e.title || '').match(/S(\d+)\s*E(\d+)/i);
+      if (m && +m[1] === (sn || 1) && +m[2] === en) return true;
+      const m2 = String(e.id || '').match(/^(\d+):(\d+):/);
+      return m2 && +m2[1] === (sn || 1) && +m2[2] === en;
+    });
+    if (exact) return exact;
+    // 2. Episode-number match (S*E<n>, E<n>, Episode <n>, :n:id, or leading number)
+    const byNum = arr.find(e => {
+      const t = String(e.title || '');
+      const m = t.match(/S\d+\s*E(\d+)/i) || t.match(/\bE(?:p(?:isode)?)?\.?\s*0*(\d+)\b/i) || t.match(/^\s*0*(\d+)\b/);
+      if (m && +m[1] === en) return true;
+      const m2 = String(e.id || '').match(/:(\d+):[^:]*$/);
+      return m2 && +m2[1] === en;
+    });
+    if (byNum) return byNum;
+    // 3. Single-entry fallback (only if it does not declare a conflicting episode number)
+    if (arr.length === 1 && en === 1) return arr[0];
+    return null;
+  };
+  // Shared IMDb/TMDB resolution so Stremio & Nuvio don't make duplicate lookups.
+  let metaLookupP = null;
+  const resolveIds = () => {
+    if (metaLookupP) return metaLookupP;
+    metaLookupP = (async () => {
+      let imdbId = meta.imdbId || meta.imdb_id || (/^tt\d+/i.test(String(id || '')) ? String(id).split(':')[0] : null) || (/^tt\d+/i.test(String(meta.id || '')) ? String(meta.id).split(':')[0] : null);
+      let tmdbId = (String(id || '').match(/^tmdb:(\d+)/) || [])[1] || (String(meta.src || '').match(/^tmdb:(\d+)/) || [])[1] || meta.tmdb || null;
+      if ((!imdbId || !tmdbId) && q) {
+        try {
+          const f = await api('meta:full', q, type, meta.year, imdbId, tmdbId);
+          if (f) {
+            if (!tmdbId && f.src === 'tmdb' && f.id) tmdbId = f.id;
+            if (!imdbId && f.imdbId) imdbId = f.imdbId;
+            if (!imdbId && /^tt\d+/i.test(String(f.id || ''))) imdbId = f.id;
+          }
+        } catch {}
+      }
+      return { imdbId, tmdbId };
+    })();
+    return metaLookupP;
+  };
   // Direct (exact-episode) lookups first — fastest, always the right episode.
-  let nuvioDirect = false;
-  if (isCS) {
-    for (const n of tickedCs()) if (n === prov) add('cloudstream', n, api('cs:links', n, id));
-  } else if (isHK) {
-    for (const n of tickedHk()) if (n === prov) add('hikari', n, api('hk:streams', n, meta.id, id));
-  } else if (meta.src && String(meta.src).startsWith('tmdb:')) {
-    add('nuvio', 'Nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
-  } else if (meta.src) {
+  const queriedCs = new Set(), queriedHk = new Set();
+  if (isCS && prov && id) {
+    queriedCs.add(prov);
+    add('cloudstream', prov, api('cs:links', prov, id));
+  } else if (isHK && prov) {
+    queriedHk.add(prov);
+    add('hikari', prov, api('hk:streams', prov, meta.id, id));
+  } else if (meta.src && !String(meta.src).startsWith('tmdb:')) {
     add('scraper', meta.src, api('hikari:streams', meta.src, id));
-  } else {
-    add('stremio', 'Stremio', api('stremio:streams', type, id));
-    add('nuvio', 'Nuvio', api('nuvio:streams', type, id)); nuvioDirect = true;
   }
-  // Same title everywhere else (title search → best match → same episode).
+  const runCsProv = async (n) => {
+    const res = await searchWithFallback((qq) => api('cs:search', n, qq));
+    const cands = rankMatches(res);
+    if (!cands.length) { errs.push(n + ': no match'); return []; }
+    for (const b of cands) {
+      try {
+        const d = await api('cs:details', n, b.id);
+        if (type === 'movie') {
+          const ep0 = (d && d.eps && d.eps[0]) || { id: b.id };
+          const links = await api('cs:links', n, ep0.id || b.id);
+          if (links && links.length) return links;
+        } else {
+          const t = matchEpNo(d && d.eps, curSn, curEn);
+          if (t) {
+            const links = await api('cs:links', n, t.id);
+            if (links && links.length) return links;
+          }
+        }
+      } catch {}
+    }
+    errs.push(n + (type === 'movie' ? ': no streams' : ': episode not found'));
+    return [];
+  };
+  const runHkProv = async (n) => {
+    const res = await searchWithFallback((qq) => api('hk:search', n, qq));
+    const cands = rankMatches(res);
+    if (!cands.length) { errs.push(n + ': no match'); return []; }
+    for (const b of cands) {
+      try {
+        const d = await api('hk:details', n, b.id);
+        if (type === 'movie') {
+          const ep0 = d && d.eps && d.eps[0];
+          const streams = await api('hk:streams', n, b.id, ep0 ? ep0.id : undefined);
+          if (streams && streams.length) return streams;
+        } else {
+          const t = matchEpNo(d && d.eps, curSn, curEn);
+          if (t) {
+            const streams = await api('hk:streams', n, b.id, t.id);
+            if (streams && streams.length) return streams;
+          }
+        }
+      } catch {}
+    }
+    errs.push(n + (type === 'movie' ? ': no streams' : ': episode not found'));
+    return [];
+  };
+  // Query all currently-live CloudStream, Hikari, Universal Scrapers, Stremio, and Nuvio providers in parallel.
   if (q) {
     for (const n of tickedCs()) {
-      if (isCS && n === prov) continue;
-      add('cloudstream', n, (async () => {
-        const res = await api('cs:search', n, q); const b = bestOf(res); if (!b) { errs.push(n + ': no match'); return []; }
-        if (type === 'movie') return api('cs:links', n, b.id);
-        const d = await api('cs:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) { errs.push(n + ': episode not found'); return []; }
-        return api('cs:links', n, t.id);
-      })());
+      if (queriedCs.has(n)) continue;
+      queriedCs.add(n);
+      add('cloudstream', n, runCsProv(n));
     }
     for (const n of tickedHk()) {
-      if (isHK && n === prov) continue;
-      add('hikari', n, (async () => {
-        const res = await api('hk:search', n, q); const b = bestOf(res); if (!b) { errs.push(n + ': no match'); return []; }
-        if (type === 'movie') return api('hk:streams', n, b.id, undefined);
-        const d = await api('hk:details', n, b.id); const t = matchEpNo(d.eps, curEn); if (!t) { errs.push(n + ': episode not found'); return []; }
-        return api('hk:streams', n, b.id, t.id);
-      })());
+      if (queriedHk.has(n)) continue;
+      queriedHk.add(n);
+      add('hikari', n, runHkProv(n));
     }
     for (const s of (S.scrapers || [])) {
       if (!isCS && !isHK && meta.src === s.name) continue;
       add('scraper', s.name, (async () => {
-        const res = await api('hikari:search', s.name, q); const b = bestOf(res); if (!b) { errs.push(s.name + ': no match'); return []; }
+        const res = await searchWithFallback((qq) => api('hikari:search', s.name, qq));
+        const b = rankMatches(res)[0]; if (!b) { errs.push(s.name + ': no match'); return []; }
         const list = await api('hikari:episodes', s.name, b.id);
         if (type === 'movie') return api('hikari:streams', s.name, ((list || [])[0] || {}).id || b.id);
-        const t = matchEpNo(list, curEn); if (!t) { errs.push(s.name + ': episode not found'); return []; }
+        const t = matchEpNo(list, curSn, curEn); if (!t) { errs.push(s.name + ': episode not found'); return []; }
         return api('hikari:streams', s.name, t.id);
       })());
     }
-    for (const a of (S.addons || [])) for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search'))) add('stremio', a.manifest.name + ' search', (async () => {
-      const j = await api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q));
-      const metas = (j.metas || []).slice(0, 2), all = [];
-      for (const mm of metas) {
-        try {
-          const st = await api('stremio:streams', mm.type || c.type, mm.id);
-          for (const s of (st || [])) all.push({ ...s, title: `${mm.name || mm.title || ''} · ${s.title || s.name || ''}` });
-        } catch {}
+  }
+  // Stremio: run EVERY stream addon independently (by direct Stremio ID or resolved IMDb ID).
+  const isStremioOrigin = !meta.src && id;
+  for (const a of (S.addons || [])) {
+    const hasStream = (a.manifest.resources || []).some(r => (r.name || r) === 'stream');
+    if (hasStream) {
+      add('stremio', a.manifest.name, (async () => {
+        let stId = isStremioOrigin ? id : null;
+        if (!stId) {
+          const { imdbId, tmdbId } = await resolveIds();
+          const baseId = imdbId || (tmdbId ? `tmdb:${tmdbId}` : null);
+          if (!baseId) return [];
+          stId = type === 'movie' ? baseId : `${baseId}:${curSn || 1}:${curEn || 1}`;
+        }
+        return api('stremio:streamsFor', a.base, type, stId);
+      })());
+    }
+    if (q && !isStremioOrigin) {
+      for (const c of (a.manifest.catalogs || []).filter(c => (c.extra || []).some(e => e.name === 'search'))) {
+        add('stremio', a.manifest.name + ' search', (async () => {
+          const j = await api('stremio:catalog', a.base, c.type, c.id, 'search=' + encodeURIComponent(q));
+          const metas = (j.metas || []).slice(0, 2), all = [];
+          for (const mm of metas) {
+            try {
+              const mmType = mm.type || (c.type === 'tv' ? 'series' : c.type);
+              const reqId = (type === 'series' && !String(mm.id).includes(':')) ? `${mm.id}:${curSn || 1}:${curEn || 1}` : mm.id;
+              const st = await api('stremio:streamsFor', a.base, mmType, reqId);
+              for (const s of (st || [])) all.push({ ...s, title: `${mm.name || mm.title || ''} · ${s.title || s.name || ''}` });
+            } catch {}
+          }
+          return all;
+        })());
       }
-      return all;
-    })());
-    if (!nuvioDirect) add('nuvio', 'Nuvio', (async () => {
-      let tid = null;
-      const m1 = String(id || '').match(/^tmdb:(\d+)/) || String(meta.src || '').match(/^tmdb:(\d+)/);
-      if (m1) tid = m1[1]; else if (meta.tmdb) tid = meta.tmdb;
-      else { try { const f = await api('meta:full', q, type, meta.year); tid = f && (f.id || (f.meta && f.meta.tmdb)); } catch (e) { errs.push('Nuvio: title lookup failed'); } }
-      if (!tid) { errs.push('Nuvio: no TMDB id'); return []; }
-      return api('nuvio:streams', type, type === 'movie' ? `tmdb:${tid}` : `tmdb:${tid}:${curSn || 1}:${curEn || 1}`);
+    }
+  }
+  // Nuvio: run EACH installed scraper as its own parallel job so one slow/broken scraper never stalls the rest.
+  const nvAliases = type === 'movie' ? ['movie'] : ['tv', 'series', 'anime', 'show'];
+  const activeNuvio = (S.nuvio || []).flatMap(r => (r.scrapers || []).filter(sc => sc.installed && (!Array.isArray(sc.supportedTypes) || !sc.supportedTypes.length || sc.supportedTypes.some(t => nvAliases.includes(String(t).toLowerCase())))).map(sc => ({ repo: r, sc })));
+  for (const { repo, sc } of activeNuvio) {
+    add('nuvio', sc.name || sc.id, (async () => {
+      let rawNuvioId = (meta.src && String(meta.src).startsWith('tmdb:')) ? id : null;
+      if (!rawNuvioId) {
+        const { tmdbId, imdbId } = await resolveIds();
+        const baseId = tmdbId ? `tmdb:${tmdbId}` : imdbId;
+        if (!baseId) { errs.push((sc.name || sc.id) + ': no TMDB/IMDB id'); return []; }
+        rawNuvioId = type === 'movie' ? baseId : `${baseId}:${curSn || 1}:${curEn || 1}`;
+      }
+      return api('nuvio:runOne', repo.base, sc.id, type, rawNuvioId);
     })());
   }
-  await Promise.race([Promise.all(jobs), new Promise(r => setTimeout(r, 60000))]);
+  // If CS/HK engines are still starting up and have installed plugins not yet live, wait briefly and query newly-loaded providers too.
+  const wantMoreCs = (S.cs3 || []).some(r => (r.plugins || []).some(p => p.installed)) && (S.csStarting || !(S.csProviders || []).length);
+  const wantMoreHk = (S.hikari || []).some(r => (r.plugins || []).some(p => p.installed && !p.bridgedCs)) && (S.hkStarting || !(S.hkProviders || []).length);
+  if (q && (wantMoreCs || wantMoreHk)) {
+    try { ensureEngines(); } catch {}
+    jobs.push((async () => {
+      const subJobs = [];
+      for (let i = 0; i < 12; i++) {
+        if (gen != null && gen !== window.__playGen) return;
+        await new Promise(r => setTimeout(r, 2000));
+        const [a, b] = await Promise.all([api('cs:status').catch(() => null), api('hk:status').catch(() => null)]);
+        if (a && a.providers) S.csProviders = a.providers;
+        if (b && b.providers) S.hkProviders = b.providers;
+        for (const n of tickedCs()) {
+          if (!queriedCs.has(n)) {
+            queriedCs.add(n);
+            subJobs.push(Promise.race([runCsProv(n), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 40000))]).then(tag('cloudstream')).catch(e => { errs.push(n + ': ' + String((e && e.message) || e).slice(0, 120)); }));
+          }
+        }
+        for (const n of tickedHk()) {
+          if (!queriedHk.has(n)) {
+            queriedHk.add(n);
+            subJobs.push(Promise.race([runHkProv(n), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 40000))]).then(tag('hikari')).catch(e => { errs.push(n + ': ' + String((e && e.message) || e).slice(0, 120)); }));
+          }
+        }
+        if ((!wantMoreCs || !(a && a.starting)) && (!wantMoreHk || !(b && b.starting))) break;
+      }
+      if (subJobs.length) await Promise.allSettled(subJobs);
+    })());
+  }
+  await Promise.race([Promise.allSettled(jobs), new Promise(r => setTimeout(r, 55000))]);
   out.errors = errs;
   return out;
 }
@@ -1170,21 +1402,24 @@ async function openServers(meta, eps, epIdx) {
     const mh = $('#srvmeta');
     if (mh) mh.textContent = [full.meta.rating ? '★ ' + Number(full.meta.rating).toFixed(1) : '', full.meta.year || meta.year || '', full.meta.runtime ? fmtMin(full.meta.runtime) : '', ...((full.meta.genres || []).slice(0, 4))].filter(Boolean).join(' · ');
   }).catch(() => {});
-  // Engines may be down (cold start / crash) — kick and wait for providers
-  // (bounded); otherwise every source comes back empty and the page says zero.
+  // Engines may be down (cold start / crash) — kick now; collectServers also waits for any booting CS/HK engines in parallel.
   try { ensureEngines(); } catch {}
-  const hasSrc = () => (S.csProviders || []).length || (S.hkProviders || []).length || (S.addons || []).length || (S.scrapers || []).length || ((S.nuvio || []).some(r => (r.scrapers || []).some(s => s.installed)));
-  if (!hasSrc() && tab === 'servers') {
-    const sl = $('#srvlist'); if (sl) sl.innerHTML = '<div class="empty">Starting engines…</div>';
-    for (let i = 0; i < 15 && tab === 'servers' && !hasSrc(); i++) {
-      await new Promise(r => setTimeout(r, 2000));
-      try { const a = await api('cs:status').catch(() => null); if (a && a.providers) S.csProviders = a.providers; if (a) S.csRunning = !!a.running; if (a && a.errors) S.csErrors = a.errors; } catch {}
-      try { const b = await api('hk:status').catch(() => null); if (b && b.providers) S.hkProviders = b.providers; if (b) S.hkRunning = !!b.running; if (b && b.errors) S.hkErrors = b.errors; } catch {}
+  const cKey = `${meta.__mid || meta.id}|${curEp}|${ep.id || ''}`;
+  window.__srvCollectDone = null;
+  window.__srvCollectingKey = cKey;
+  const syncLive = (live) => {
+    servers = live;
+    if (tab === 'servers') render();
+    const pc = window.__playerCtx;
+    if (pc && pc.meta === meta && pc.epIdx === curEp) {
+      mergeServers(pc, live);
+      refreshPlayerDrawer();
     }
-    if (tab !== 'servers') return;
-  }
-  servers = await collectServers(meta, ep.id, (live) => { servers = live; if (tab === 'servers') render(); }, ep);
+  };
+  servers = await collectServers(meta, ep.id, syncLive, ep);
+  if (window.__srvCollectingKey === cKey) window.__srvCollectDone = cKey;
   done = true; if (tab === 'servers') render();
+  syncLive(servers);
   // Expose the finished list to the player drawer even if the user already pressed play.
   window.__lastServers = { list: servers, meta, eps };
 }
@@ -1246,8 +1481,8 @@ async function loadOneSub(url, headers) {
 }
 // Subtitles from EVERY server for this episode, not just the playing one.
 // The playing server + top-5 quality servers load eagerly; the rest lazy-load on pick.
-async function setupSubs(playing, allServers) {
-  const sel = $('#psub'); sel.innerHTML = '<option value="-1">Subtitles off</option>';
+async function setupSubs(playing, allServers, gen) {
+  const sel = $('#psub'); if (sel) sel.innerHTML = '<option value="-1">Subtitles off</option>';
   vid.querySelectorAll('track').forEach(t => t.remove());
   window.__pendingSubs = [];
   const seen = new Set(), entries = [];
@@ -1263,20 +1498,21 @@ async function setupSubs(playing, allServers) {
   const rest = ((allServers || []).filter(s => s !== playing)).sort((a, b) => qRank(qOf(b)) - qRank(qOf(a)));
   rest.slice(0, 5).forEach(s => pushFrom(s, true));
   rest.slice(5).forEach(s => pushFrom(s, false));
-  for (const e of entries) {
-    if (!e.eager) { window.__pendingSubs.push(e); continue; }
+  await Promise.all(entries.map(async (e) => {
+    if (!e.eager) { window.__pendingSubs.push(e); return; }
     try { e.blob = await loadOneSub(e.url, e.headers); } catch {}
     if (!e.blob) window.__pendingSubs.push(e);
-  }
+  }));
+  if (gen != null && gen !== window.__playGen) return;
   let n = 0;
   for (const e of entries) {
     if (!e.blob) continue;
     const tr = document.createElement('track'); tr.kind = 'subtitles'; tr.label = e.label + (e.from ? ' · ' + e.from : '');
     try { tr.srclang = String(e.label).slice(0, 2).toLowerCase(); } catch {}
-    tr.src = e.blob; tr.default = false; vid.appendChild(tr); sel.add(new Option(tr.label, n++));
+    tr.src = e.blob; tr.default = false; vid.appendChild(tr); if (sel) sel.add(new Option(tr.label, n++));
   }
   const tracks = [...vid.textTracks];
-  if (tracks.length && !tracks.some(t => t.mode === 'showing')) { tracks[0].mode = 'showing'; sel.value = '0'; }
+  if (tracks.length && !tracks.some(t => t.mode === 'showing')) { tracks[0].mode = 'showing'; if (sel) sel.value = '0'; }
   try { refreshSubSelect(); } catch {}
 }
 // Load a lazy (pending) subtitle on pick, then show it.
@@ -1352,6 +1588,11 @@ setInterval(() => { // stall watchdog: playing but frozen -> skip to the next un
     playFromList(c.servers, nxt, c.title, c.meta, c.eps, c.epIdx, c.gen, vid.currentTime).catch(() => {});
   } catch {}
 }, 5000);
+function stopCurrentMedia() {
+  try { vid.pause(); } catch {}
+  if (hls) { try { hls.destroy(); } catch {} hls = null; }
+  try { vid.removeAttribute('src'); vid.load(); } catch {}
+}
 function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
   return new Promise(async (resolve, reject) => {
     if (gen !== window.__playGen) return reject(new Error('superseded'));
@@ -1370,44 +1611,63 @@ function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
       const hdr = item.headers || (item.behaviorHints && item.behaviorHints.proxyHeaders && item.behaviorHints.proxyHeaders.request);
       if (hdr) await api('player:headers', item.url, hdr).catch(() => {});
       if (gen !== window.__playGen) return reject(new Error('superseded'));
+      // Stop any previously playing media BEFORE loading the new server so old audio/video never bleeds through.
+      stopCurrentMedia();
       const my = gen;
-      const fail = (e) => { if (my !== window.__playGen) return; try { cleanup(); } catch {} reject(e || new Error('unplayable')); };
-      const ok = () => { if (my !== window.__playGen) return; cleanup(); resolve(true); };
-      const to = setTimeout(() => fail(new Error('Timed out — trying next server')), fuseMs || 15000);
+      let to = null;
+      const cleanup = (destroyOnFail) => {
+        if (to) { clearTimeout(to); to = null; }
+        vid.removeEventListener('playing', ok);
+        vid.removeEventListener('error', onErr);
+        if (hls) { try { hls.off(Hls.Events.ERROR, onHlsErr); } catch {} }
+        if (destroyOnFail) stopCurrentMedia();
+      };
+      const fail = (e) => { if (my !== window.__playGen) return; try { cleanup(true); } catch {} reject(e || new Error('unplayable')); };
+      const ok = () => { if (my !== window.__playGen) return; cleanup(false); resolve(true); };
       const onErr = () => fail(new Error('Playback error — trying next server'));
       const onHlsErr = (_, d) => { if (d && d.fatal) fail(new Error('Playback error: ' + d.details)); };
-      const cleanup = () => { clearTimeout(to); vid.removeEventListener('playing', ok); vid.removeEventListener('error', onErr); if (hls) { try { hls.off(Hls.Events.ERROR, onHlsErr); } catch {} } };
-      if (hls) { try { hls.destroy(); } catch {} hls = null; }
       $('#player').hidden = false; $('#ptitle').textContent = title || '';
       api('player:state', true).catch(() => {});
       ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
-      await setupSubs(item, (window.__playerCtx && window.__playerCtx.gen === gen && window.__playerCtx.servers) || [item]);
-      if (gen !== window.__playGen) return reject(new Error('superseded'));
+      // Start subtitles in parallel so slow subtitle downloads never stall playback or eat the server timeout.
+      setupSubs(item, (window.__playerCtx && window.__playerCtx.gen === gen && window.__playerCtx.servers) || [item], gen).catch(() => {});
+      to = setTimeout(() => fail(new Error('Timed out — trying next server')), fuseMs || 18000);
       vid.addEventListener('playing', ok, { once: true });
       vid.addEventListener('error', onErr, { once: true });
-      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) { hls = new Hls({ maxLogLevel: 60 }); hls.on(Hls.Events.ERROR, onHlsErr); try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {} try { hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setTimeout(syncAudBtn, 400)); } catch {} hls.loadSource(item.url); hls.attachMedia(vid); }
-      else { try { vid.src = item.url; } catch (e) { return fail(e); } }
+      if (startPos > 5) {
+        const seekStart = () => { if (my === window.__playGen) { try { vid.currentTime = startPos; } catch {} } };
+        vid.addEventListener('loadedmetadata', seekStart, { once: true });
+      }
+      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) {
+        hls = new Hls({ maxLogLevel: 60 });
+        hls.on(Hls.Events.ERROR, onHlsErr);
+        try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {}
+        try { hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setTimeout(syncAudBtn, 400)); } catch {}
+        hls.loadSource(item.url); hls.attachMedia(vid);
+      } else {
+        try { vid.src = item.url; } catch (e) { return fail(e); }
+      }
       setupQualMenu();
       try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
-      if (startPos > 5) { try { vid.currentTime = startPos; } catch {} }
+      if (startPos > 5 && vid.readyState >= 1) { try { vid.currentTime = startPos; } catch {} }
     } catch (e) { reject(e); }
   });
 }
 // Play from a server list.
 // A tap (genOpt == null: servers-page row, drawer pick) plays THAT server FIRST —
-// immediately, no probe wait, no speed re-sort ahead of it. Only if it dies do the
-// rest race: your provider's servers first, then fastest-first.
-// Auto-play (genOpt set: episode race/switch, stall skip) probes everything and
-// plays your provider first (fastest inside), then fastest of the rest.
+// immediately, no probe wait, no speed re-sort ahead of it.
 async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos) {
   if (!list || !list.length) return toast('No streams found.');
   const userPick = genOpt == null; // direct tap — this exact server first
-  const keepPref = (!userPick && window.__playerCtx && window.__playerCtx.pref) || window.__prefProv || null;
+  const prevCtx = window.__playerCtx;
+  const prevPlaying = (userPick && prevCtx && prevCtx.epIdx === (epIdx || 0)) ? prevCtx.playing : null;
+  const keepPref = (!userPick && prevCtx && prevCtx.pref) || window.__prefProv || null;
   const gen = userPick ? ++window.__playGen : genOpt;
   window.__playedOnce = false; // new playback: splash allowed again until first frame
+  stopCurrentMedia();
   const bg = (meta && (meta.backdrop || meta.poster)) || '';
   const pref = keepPref || originPref(meta);
-  const ctx = window.__playerCtx = { servers: [...list], tried: list.map(() => false), sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0, playing: null, collecting: !!(window.__playerCtx && window.__playerCtx.collecting), gen, pref };
+  const ctx = window.__playerCtx = { servers: [...list], tried: list.map(() => false), sidx: idx || 0, title, meta, eps: eps || [], epIdx: epIdx || 0, playing: list[idx || 0] || null, collecting: !!(prevCtx && prevCtx.collecting), gen, pref };
   stallTouch();
   const hdrOf = (s) => s.headers || (s.behaviorHints && s.behaviorHints.proxyHeaders && s.behaviorHints.proxyHeaders.request);
   const scored = new Map();
@@ -1420,7 +1680,8 @@ async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos
   })();
   const rankMs = (i) => scored.has(i) ? scored.get(i) : 5e11;
   const inPref = (i) => { try { return !!(pref && srcOf(list[i]).toLowerCase() === String(pref).toLowerCase()); } catch { return false; } };
-  const byPrefSpeed = (a, b) => (((inPref(b) ? 1 : 0) - (inPref(a) ? 1 : 0)) || (rankMs(a) - rankMs(b)));
+  const isPrev = (i) => !!(prevPlaying && list[i] === prevPlaying);
+  const byPrefSpeed = (a, b) => (((isPrev(a) ? 1 : 0) - (isPrev(b) ? 1 : 0)) || ((inPref(b) ? 1 : 0) - (inPref(a) ? 1 : 0)) || (rankMs(a) - rankMs(b)));
   const win = (s) => {
     ctx.playing = s;
     const pi = ctx.servers.indexOf(s); if (pi >= 0) ctx.sidx = pi;
@@ -1430,12 +1691,16 @@ async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos
     const spb = $('#pspeedbtn'); if (spb) spb.textContent = (Math.round(vid.playbackRate * 100) / 100) + 'x';
     try { applyFit((S.settings && S.settings.videoFit) || 'Fit'); } catch {}
     refreshPlayerDrawer(); stallTouch();
-    // Keep loading the rest in the background so switching is instant.
+    // Keep loading the rest in the background ONLY if openServers didn't already collect/start collecting for this episode.
     if (meta && eps && eps.length) {
       const curEp = eps[epIdx || 0];
       const wantEp = epIdx || 0;
-      const keep = (live) => { try { const c2 = window.__playerCtx; if (c2 && c2.gen === gen && c2.meta === meta && c2.epIdx === wantEp) { mergeServers(c2, live); refreshPlayerDrawer(); } } catch {} };
-      collectServers(meta, curEp && curEp.id, keep, curEp, gen).then(keep).catch(() => {});
+      const cKey = `${meta.__mid || meta.id}|${wantEp}|${(curEp && curEp.id) || ''}`;
+      if (window.__srvCollectDone !== cKey && window.__srvCollectingKey !== cKey) {
+        window.__srvCollectingKey = cKey;
+        const keep = (live) => { try { const c2 = window.__playerCtx; if (c2 && c2.gen === gen && c2.meta === meta && c2.epIdx === wantEp) { mergeServers(c2, live); refreshPlayerDrawer(); } } catch {} };
+        collectServers(meta, curEp && curEp.id, keep, curEp, gen).then(live => { if (window.__srvCollectingKey === cKey) window.__srvCollectDone = cKey; keep(live); }).catch(() => {});
+      }
     }
   };
   let lastErr = null;
@@ -1444,15 +1709,18 @@ async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos
     ploadShow(bg, title, `Trying ${srcOf(ps) || 'server'}…`);
     ctx.tried[p] = true;
     try {
-      await tryPlayOnce(ps, title, bg, gen, startPos || 0, 10000);
+      await tryPlayOnce(ps, title, bg, gen, startPos || 0, 20000);
       if (gen !== window.__playGen) return;
       win(ps); return;
-    } catch (e) { if (e && e.message === 'superseded') return; lastErr = e; }
-    // The tap died — the rest race below: your provider first, then fastest.
+    } catch (e) {
+      if (e && e.message === 'superseded') return;
+      lastErr = e;
+      toast(`${srcOf(ps) || 'Selected server'} failed — trying next server`);
+    }
   } else {
     ploadShow(bg, title, `Probing ${list.length} servers…`);
   }
-  // Fallback race — everything the tap didn't already try, your provider first.
+  // Fallback race — everything the tap didn't already try, putting any previously-abandoned server last.
   const rest = userPick ? list.map((_, i) => i).filter(i => i !== (idx || 0)) : list.map((_, i) => i);
   if (!rest.length) {
     if (gen !== window.__playGen) return;
@@ -1473,7 +1741,7 @@ async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos
     ctx.tried[i] = true; n++;
     toast(`Server ${n}/${list.length}…`); ploadShow(bg, title, `Server ${n}/${list.length}…`);
     try {
-      await tryPlayOnce(s, title, bg, gen, (!userPick && n === 1) ? (startPos || 0) : 0, 10000);
+      await tryPlayOnce(s, title, bg, gen, startPos || 0, 12000);
       if (gen !== window.__playGen) return;
       win(s); return;
     } catch (e) { if (e && e.message === 'superseded') return; lastErr = e; }
@@ -1501,7 +1769,10 @@ function playerDrawer(title, rows, onPick) {
 function refreshPlayerDrawer() {
   const dr = $('#drawer');
   if (!dr || dr.hidden || !window.__playerCtx) return;
-  const k = dr.dataset.k; dr.hidden = true;
+  const k = dr.dataset.k;
+  if (k === 'Servers' && window.__updatePlayerServersDrawer) { window.__updatePlayerServersDrawer(); return; }
+  if (k === 'Episodes' && window.__updatePlayerEpisodesDrawer) { window.__updatePlayerEpisodesDrawer(); return; }
+  dr.hidden = true;
   if (k === 'Servers') window.openPlayerServers(); else if (k === 'Episodes') window.openPlayerEpisodes();
 }
 // Quality buckets parsed from server titles ("VegaMovies 1080p", "4K", ...).
@@ -1537,22 +1808,32 @@ const qChips = (s) => {
 window.openPlayerServers = () => {
   const c = window.__playerCtx; if (!c || !c.servers || !c.servers.length) return toast('Servers still loading…');
   const dr = $('#drawer');
-  if (!dr.hidden && dr.dataset.k === 'Servers') { dr.hidden = true; return; }
+  if (!dr.hidden && dr.dataset.k === 'Servers') { dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi(); return; }
   dr.dataset.k = 'Servers'; dr.hidden = false;
   dr.classList.add('wide');
+  clearTimeout(hideT); $('#pui').classList.remove('hide');
   const f = srvState();
-  const playingSrc = (c.servers[c.sidx] && srcOf(c.servers[c.sidx])) || '';
   const draw = () => {
-    const groups = srvGroups(c.servers, effPref(c.servers, c.meta));
-    dr.innerHTML = `<div class="drhead"><div><h3>Servers</h3><small>${c.servers.length} available · playing ${esc(playingSrc)}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
-      + `<div class="drchips">${srvChipsHtml(c.servers, f, 'dr')}</div>`
+    const curCtx = window.__playerCtx || c;
+    const prevScroll = (dr.querySelector('.drlist') && dr.querySelector('.drlist').scrollTop) || 0;
+    const playingSrc = (curCtx.servers[curCtx.sidx] && srcOf(curCtx.servers[curCtx.sidx])) || '';
+    const groups = srvGroups(curCtx.servers, effPref(curCtx.servers, curCtx.meta));
+    dr.innerHTML = `<div class="drhead"><div><h3>Servers</h3><small>${curCtx.servers.length} available · playing ${esc(playingSrc)}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
+      + `<div class="drchips">${srvChipsHtml(curCtx.servers, f, 'dr')}</div>`
       + `<div class="drlist">` + (groups.map(g => ({ g: g.name, rows: g.rows.filter(s => srvOk(s, f)) })).filter(x => x.rows.length).map(({ g, rows }) =>
         `<div class="drg"><span class="sav sm" style="background:${avColor(g)}">${esc(g.slice(0, 1).toUpperCase())}</span><b>${esc(g)}</b><span class="tag">${rows.length}</span></div>`
-        + rows.map(s => srvRowHtml(s, c.servers.indexOf(s), c.sidx)).join('')).join('')) + `</div>`;
-    $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); };
-    srvBindChips(dr, c.servers, f, draw, 'dr');
-    dr.querySelectorAll('.srow').forEach(el => el.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); playFromList(c.servers, +el.dataset.i, c.title, c.meta, c.eps, c.epIdx); });
+        + rows.map(s => srvRowHtml(s, curCtx.servers.indexOf(s), curCtx.sidx)).join('')).join('')) + `</div>`;
+    const listEl = dr.querySelector('.drlist');
+    if (listEl && prevScroll) listEl.scrollTop = prevScroll;
+    $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi(); };
+    srvBindChips(dr, curCtx.servers, f, draw, 'dr');
+    dr.querySelectorAll('.srow').forEach(el => el.onclick = () => {
+      dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi();
+      const resumeAt = (vid && isFinite(vid.currentTime) && vid.currentTime > 5) ? Math.floor(vid.currentTime) : 0;
+      playFromList(curCtx.servers, +el.dataset.i, curCtx.title, curCtx.meta, curCtx.eps, curCtx.epIdx, null, resumeAt);
+    });
   };
+  window.__updatePlayerServersDrawer = draw;
   draw();
 };
 // Player episodes: every row shows its own TMDB still — provider art is often
@@ -1615,23 +1896,32 @@ function epThumbApply(row, c, e) {
 window.openPlayerEpisodes = () => {
   const c = window.__playerCtx; if (!c || !c.eps || !c.eps.length) return toast('This plays a single movie.');
   const dr = $('#drawer');
-  if (!dr.hidden && dr.dataset.k === 'Episodes') { dr.hidden = true; return; }
+  if (!dr.hidden && dr.dataset.k === 'Episodes') { dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi(); return; }
   dr.dataset.k = 'Episodes'; dr.hidden = false;
   dr.classList.add('wide');
-  const curNo = epNumOf(c.eps[c.epIdx] || {}, c.epIdx);
-  dr.innerHTML = `<div class="drhead"><div><h3>Episodes</h3><small>${c.eps.length} episodes · now playing ${curNo}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
-    + `<div class="drlist">` + c.eps.map((e, i) => {
-      const n = epNumOf(e, i);
-      const img = e.image || '';
-      const cur = i === c.epIdx;
-      return `<button class="eprow${cur ? ' cur' : ''}" data-ep="${i}"><span class="epnum">${cur ? '▶' : n}</span><span class="epthumb" data-n="${n}" style="background-image:url('${esc(img)}')"></span><span class="ept"><b>${esc(e.title || ('Episode ' + n))}</b><small>${cur ? 'Episode ' + n + ' · Now playing' : 'Episode ' + n}</small></span></button>`;
-    }).join('') + `</div>`;
-  $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); };
-  dr.querySelectorAll('[data-ep]').forEach(b => b.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); playEpisode(+b.dataset.ep); });
-  try {
-    const io = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { io.unobserve(en.target); epThumbApply(en.target, c, c.eps[+en.target.dataset.ep]); } }), { root: dr.querySelector('.drlist'), rootMargin: '400px' });
-    dr.querySelectorAll('.eprow').forEach(r => io.observe(r));
-  } catch { dr.querySelectorAll('.eprow').forEach(r => epThumbApply(r, c, c.eps[+r.dataset.ep])); }
+  clearTimeout(hideT); $('#pui').classList.remove('hide');
+  const draw = () => {
+    const curCtx = window.__playerCtx || c;
+    const prevScroll = (dr.querySelector('.drlist') && dr.querySelector('.drlist').scrollTop) || 0;
+    const curNo = epNumOf(curCtx.eps[curCtx.epIdx] || {}, curCtx.epIdx);
+    dr.innerHTML = `<div class="drhead"><div><h3>Episodes</h3><small>${curCtx.eps.length} episodes · now playing ${curNo}</small></div><button class="btn sm ghost" id="drclose">✕</button></div>`
+      + `<div class="drlist">` + curCtx.eps.map((e, i) => {
+        const n = epNumOf(e, i);
+        const img = e.image || '';
+        const cur = i === curCtx.epIdx;
+        return `<button class="eprow${cur ? ' cur' : ''}" data-ep="${i}"><span class="epnum">${cur ? '▶' : n}</span><span class="epthumb" data-n="${n}" style="background-image:url('${esc(img)}')"></span><span class="ept"><b>${esc(e.title || ('Episode ' + n))}</b><small>${cur ? 'Episode ' + n + ' · Now playing' : 'Episode ' + n}</small></span></button>`;
+      }).join('') + `</div>`;
+    const listEl = dr.querySelector('.drlist');
+    if (listEl && prevScroll) listEl.scrollTop = prevScroll;
+    $('#drclose').onclick = () => { dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi(); };
+    dr.querySelectorAll('[data-ep]').forEach(b => b.onclick = () => { dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi(); playEpisode(+b.dataset.ep); });
+    try {
+      const io = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { io.unobserve(en.target); epThumbApply(en.target, curCtx, curCtx.eps[+en.target.dataset.ep]); } }), { root: dr.querySelector('.drlist'), rootMargin: '400px' });
+      dr.querySelectorAll('.eprow').forEach(r => io.observe(r));
+    } catch { dr.querySelectorAll('.eprow').forEach(r => epThumbApply(r, curCtx, curCtx.eps[+r.dataset.ep])); }
+  };
+  window.__updatePlayerEpisodesDrawer = draw;
+  draw();
   ensurePlayerEpImages().catch(() => {});
 };
 async function playEpisode(i) {
@@ -1666,7 +1956,7 @@ async function playEpisode(i) {
 }
 vid.onplaying = () => { window.__playedOnce = true; stallTouch(); ploadHide(); };
 vid.onwaiting = () => { if (!vid.ended && !window.__playedOnce) ploadShow(null, null, 'Buffering…'); };
-let closePlayer = () => { window.__playGen = (window.__playGen || 0) + 1; try { playToken++; } catch {} vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; const ab = $('#paudbtn'); if (ab) ab.textContent = 'Audio'; } catch {} try { closePops(); } catch {} try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {} window.__playerCtx = null; $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
+let closePlayer = () => { clearTimeout(hideT); window.__playGen = (window.__playGen || 0) + 1; try { playToken++; } catch {} vid.pause(); vid.removeAttribute('src'); vid.load(); if (hls) { hls.destroy(); hls = null; } try { const q = $('#pqual'); if (q) { q.innerHTML = '<option value="-1">Auto</option>'; q.disabled = true; q.value = '-1'; } const qb = $('#pqualbtn'); if (qb) qb.textContent = 'Auto'; const sb = $('#psubbtn'); if (sb) sb.textContent = 'Subtitles off'; const ab = $('#paudbtn'); if (ab) ab.textContent = 'Audio'; } catch {} try { closePops(); } catch {} try { const dr = $('#drawer'); if (dr) { dr.hidden = true; dr.classList.remove('wide'); } } catch {} window.__playerCtx = null; $('#player').hidden = true; ploadHide(); api('player:state', false).catch(() => {}); if (document.fullscreenElement) document.exitFullscreen(); };
 const fmt = (t) => isFinite(t) ? `${Math.floor(t / 3600) ? Math.floor(t / 3600) + ':' : ''}${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}` : '0:00';
 const fmtMin = (m) => m ? `${Math.floor(m / 60) ? Math.floor(m / 60) + 'h ' : ''}${m % 60}m` : '';
 $('#pback').onclick = () => closePlayer(); $('#pplay').onclick = () => vid.paused ? vid.play() : vid.pause();
@@ -1809,15 +2099,30 @@ try { if (vid.textTracks && vid.textTracks.addEventListener) vid.textTracks.addE
 $('#seek').oninput = (e) => vid.currentTime = vid.duration * e.target.value / 1000;
 vid.ontimeupdate = () => { stallTouch(); $('#seek').value = vid.duration ? vid.currentTime / vid.duration * 1000 : 0; $('#ptime').textContent = `${fmt(vid.currentTime)} / ${fmt(vid.duration)}`; };
 vid.onplay = vid.onpause = () => $('#pplay').textContent = vid.paused ? '⏵' : '⏸';
+const playerUsingOverlay = () => {
+  const dr = $('#drawer'); if (dr && !dr.hidden) return true;
+  if (document.querySelector('#player .ppop:not([hidden])')) return true;
+  const m = $('#modal'); if (m && !m.hidden) return true;
+  return false;
+};
+const touchPlayerUi = () => {
+  $('#pui').classList.remove('hide');
+  clearTimeout(hideT);
+  hideT = setTimeout(() => {
+    if (!vid.paused && !playerUsingOverlay()) $('#pui').classList.add('hide');
+  }, 2500);
+};
 // Clicking anywhere outside the Servers/Episodes box dismisses it — clicks land
 // on the player overlay, not the video element, so vid.onclick alone misses them.
 $('#player').addEventListener('click', (e) => {
   const dr = $('#drawer'); if (!dr || dr.hidden) return;
   if (dr.contains(e.target) || (e.target.closest && e.target.closest('#psrvs,#peps'))) return;
-  dr.hidden = true; window.__drJustClosed = true; setTimeout(() => window.__drJustClosed = false, 0);
+  dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi();
+  window.__drJustClosed = true; setTimeout(() => window.__drJustClosed = false, 0);
 }, true);
-vid.onclick = () => { if (window.__drJustClosed) return; const dr = $('#drawer'); if (dr && !dr.hidden) { dr.hidden = true; return; } $('#pplay').click(); }; vid.ondblclick = () => $('#pfs').click();
-$('#player').onmousemove = () => { $('#pui').classList.remove('hide'); clearTimeout(hideT); hideT = setTimeout(() => { if (!vid.paused) { $('#pui').classList.add('hide'); const dr = $('#drawer'); if (dr) dr.hidden = true; } }, 2500); };
+vid.onclick = () => { if (window.__drJustClosed) return; const dr = $('#drawer'); if (dr && !dr.hidden) { dr.hidden = true; dr.classList.remove('wide'); touchPlayerUi(); return; } $('#pplay').click(); }; vid.ondblclick = () => $('#pfs').click();
+['mousemove', 'pointerdown', 'wheel', 'keydown', 'touchstart'].forEach(ev => $('#player').addEventListener(ev, touchPlayerUi, { passive: true }));
+$('#player').addEventListener('scroll', touchPlayerUi, { capture: true, passive: true });
 document.addEventListener('keydown', (e) => {
   if ($('#player').hidden || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'range') return;
   const k = e.key.toLowerCase(), seek = (d) => vid.currentTime = Math.max(0, vid.currentTime + d);
@@ -2032,7 +2337,7 @@ async function viewSettings() {
       + card('App log', 'Downloads, engine start errors, metadata fallback. Save it as a .txt and send it to the developer when something breaks.',
         `<div class="flex" style="margin-bottom:10px"><button class="btn sm" id="logr">Refresh</button><button class="btn sm ghost" id="logs">Save as .txt</button><button class="btn sm ghost" id="logc">Clear</button><span class="sp"></span><span class="mute" id="logmeta" style="font-size:12px"></span></div><pre id="logview" class="logview">Loading…</pre>`)
       + card('Install diagnostics', 'Where the app looks for Java and the engines on this machine.', `<pre id="diagview" class="logview">Loading…</pre>`);
-    const loadVer = async () => { try { const a = await api('app:version'); const el = $('#verview'); if (el) el.innerHTML = `<div class="kv"><span>App</span><b>v${esc(a.version)}</b></div><div class="kv"><span>Electron / Chrome</span><b>${esc(a.electron)} / ${esc(a.chrome)}</b></div><div class="kv"><span>Platform</span><b>${esc(a.platform)}</b></div>`; } catch (e) { const el = $('#verview'); if (el) el.textContent = 'Could not read version: ' + e.message; } };
+    const loadVer = async () => { try { const a = await api('app:version'); const el = $('#verview'); if (el) el.innerHTML = `<div class="kv"><span>App</span><b>v${esc(a.version)}</b></div><div class="kv"><span>Electron / Chrome</span><b>${esc(a.electron)} / ${esc(a.chrome)}</b></div><div class="kv"><span>Platform</span><b>${esc(a.platform)}${a.arch ? ' (' + esc(a.arch) + ')' : ''}</b></div>`; } catch (e) { const el = $('#verview'); if (el) el.textContent = 'Could not read version: ' + e.message; } };
     await loadVer();
     $('#vchk').onclick = guard(async () => { const r = await api('update:check'); const el = $('#vres'); if (el) el.innerHTML = r.update ? `v${esc(r.latest)} available. <button class="btn sm" id="vget">Get it</button>` : 'Up to date.'; const g = $('#vget'); if (g) g.onclick = () => api('open:external', r.url); });
     $('#vcopy').onclick = guard(async () => { const [a, d] = await Promise.all([api('app:version'), api('diag:paths')]); const t = JSON.stringify({ version: a, diag: d }, null, 2); try { await navigator.clipboard.writeText(t); } catch { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } toast('Diagnostics copied'); });
@@ -2051,20 +2356,25 @@ const views = { home: viewHome, search: viewSearch, ext: viewExt, settings: view
 // ---------- home DOM stash: leaving home parks the live DOM; coming back
 // restores it instantly instead of reloading every catalogue ----------
 let homeAlive = null;
-const homeKey = () => 'home:' + selProv() + '|' + (multiOn() ? '1' : '0') + '|' + JSON.stringify((S.settings && S.settings.feedOrder) || []) + '|' + JSON.stringify((S.settings && S.settings.feedOff) || []);
+const installedProvSig = () => JSON.stringify([
+  (S.addons || []).map(a => a.base),
+  (S.cs3 || []).flatMap(r => (r.plugins || []).filter(p => p.installed).map(p => p.name)),
+  (S.hikari || []).flatMap(r => (r.plugins || []).filter(p => p.installed).map(p => p.name)),
+  (S.nuvio || []).flatMap(r => (r.scrapers || []).filter(s => s.installed).map(s => s.id)),
+]);
+const homeKey = () => 'home:' + selProv() + '|' + (multiOn() ? '1' : '0') + '|' + JSON.stringify((S.settings && S.settings.feedOrder) || []) + '|' + JSON.stringify((S.settings && S.settings.feedOff) || []) + '|' + installedProvSig();
 const homeSig = () => JSON.stringify([(S.csProviders || []).map(p => p.name), (S.hkProviders || []).map(p => p.id), !!S.csRunning, !!S.hkRunning]);
 const stashHome = () => {
   try {
     const v = $('#view'); if (!v || tab !== 'home' || !v.querySelector('.homebar')) return;
     // Never park a view that never loaded rows — restoring a parked
     // "Loading…" screen is a guaranteed stuck screen on return.
-    // NOTE: real rows are `#rows .row` in BOTH feed paths (single-provider
-    // push() sets no data-rowwrap — only pushLive does).
     if (!v.querySelector('#rows .row')) { homeAlive = null; return; }
     try { clearInterval(window.__heroT); } catch {} window.__heroT = null;
+    const hasPending = !!v.querySelector('#rows [data-pending]');
     const holder = document.createElement('div');
     holder.append(...v.childNodes);
-    homeAlive = { key: homeKey(), sig: homeSig(), holder, scroll: v.scrollTop || 0 };
+    homeAlive = { key: homeKey(), sig: homeSig(), hasPending, holder, scroll: v.scrollTop || 0 };
   } catch {}
 };
 const go = guard(async (t) => { if (tab === 'home' && t !== 'home') stashHome(); window.__homeGen = (window.__homeGen || 0) + 1; try { if (window.__dslide) { clearInterval(window.__dslide); window.__dslide = null; } } catch {} try { clearInterval(window.__heroT); } catch {} window.__heroT = null; try { $('#modal').hidden = true; } catch {} try { $('#view').onscroll = null; } catch {} try { clearInterval(homePoll); } catch {} homePoll = null; tab = t; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t)); await refresh(); await views[t](); });

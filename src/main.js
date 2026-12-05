@@ -62,19 +62,24 @@ const tmdbImg = (p, size) => p ? `https://image.tmdb.org/t/p/${size || 'w500'}${
 // ---- Zero-setup runtimes: bundled JRE + prebuilt engines (no JDK, no paths) ----
 const exeName = process.platform === 'win32' ? 'java.exe' : 'java';
 const unpacked = (p) => String(p || '').replace('app.asar', 'app.asar.unpacked');
+const ensureExec = (p) => { if (process.platform !== 'win32' && p) { try { fs.chmodSync(p, 0o755); } catch {} } return p; };
 function bundledJava() {
   const cands = [];
-  try { if (process.resourcesPath) { cands.push(path.join(process.resourcesPath, 'app.asar.unpacked', 'jre', 'bin', exeName)); cands.push(path.join(process.resourcesPath, 'jre', 'bin', exeName)); } } catch {}
-  cands.push(path.join(__dirname, '..', 'jre', 'bin', exeName));
-  cands.push(unpacked(path.join(__dirname, '..', 'jre', 'bin', exeName)));
-  cands.push(path.join(app.getAppPath(), '..', 'jre', 'bin', exeName));
-  cands.push(unpacked(path.join(app.getAppPath(), '..', 'jre', 'bin', exeName)));
-  for (const c of cands) { try { if (c && fs.existsSync(c)) return c; } catch {} }
+  const pushRoot = (root) => {
+    if (!root) return;
+    cands.push(path.join(root, 'jre', 'bin', exeName));
+    cands.push(path.join(root, 'jre', 'Contents', 'Home', 'bin', exeName));
+  };
+  try { if (process.resourcesPath) { pushRoot(path.join(process.resourcesPath, 'app.asar.unpacked')); pushRoot(process.resourcesPath); } } catch {}
+  pushRoot(path.join(__dirname, '..'));
+  pushRoot(unpacked(path.join(__dirname, '..')));
+  try { pushRoot(path.join(app.getAppPath(), '..')); pushRoot(unpacked(path.join(app.getAppPath(), '..'))); } catch {}
+  for (const c of cands) { try { if (c && fs.existsSync(c)) return ensureExec(c); } catch {} }
   return null;
 }
 const javaBin = () => {
   const s = String((store.settings && store.settings.javaPath) || '').trim();
-  if (s && fs.existsSync(s)) return s;
+  if (s && fs.existsSync(s)) return ensureExec(s);
   return bundledJava() || 'java';
 };
 function bundledCsEngineArg() {
@@ -127,8 +132,23 @@ const rawGh = (u) => u.replace(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/?$/, 
 const catCacheFile = () => path.join(dataDir(), 'catalog-cache.json');
 let catCache = {};
 try { catCache = JSON.parse(fs.readFileSync(catCacheFile(), 'utf8')) || {}; } catch { catCache = {}; }
+let catWriteTimer = null;
+const flushCatCache = () => {
+  if (catWriteTimer) { clearTimeout(catWriteTimer); catWriteTimer = null; }
+  try { fs.writeFileSync(catCacheFile(), JSON.stringify(catCache)); } catch {}
+};
 const catGet = (k) => { try { const e = catCache[k]; if (!e) return null; if (Date.now() - e.ts > 24 * 3600 * 1000) return null; return e.items; } catch { return null; } };
-const catSet = (k, items) => { try { catCache[k] = { ts: Date.now(), items: (items && items.slice ? items.slice(0, 60) : items) }; const ks = Object.keys(catCache); if (ks.length > 150) for (const kk of ks.slice(0, ks.length - 150)) delete catCache[kk]; fs.writeFileSync(catCacheFile(), JSON.stringify(catCache)); } catch {} };
+const catSet = (k, items) => {
+  try {
+    catCache[k] = { ts: Date.now(), items: (items && items.slice ? items.slice(0, 60) : items) };
+    const ks = Object.keys(catCache);
+    if (ks.length > 260) for (const kk of ks.slice(0, ks.length - 260)) delete catCache[kk];
+    if (!catWriteTimer) catWriteTimer = setTimeout(() => { catWriteTimer = null; try { fs.writeFileSync(catCacheFile(), JSON.stringify(catCache)); } catch {} }, 800);
+  } catch {}
+};
+const detailMemCache = new Map();
+const detailGet = (k) => { const e = detailMemCache.get(k); if (e && Date.now() - e.ts < 10 * 60 * 1000) return e.val; return null; };
+const detailSet = (k, val) => { detailMemCache.set(k, { ts: Date.now(), val }); if (detailMemCache.size > 150) detailMemCache.delete(detailMemCache.keys().next().value); };
 // Compare dotted versions: 1 if a>b, -1 if a<b, 0 if equal.
 const cmpVer = (a, b) => { const pa = String(a || '').split('.').map(Number), pb = String(b || '').split('.').map(Number); for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d > 0 ? 1 : -1; } return 0; };
 // Recursive byte size of a file or directory (missing paths = 0).
@@ -145,12 +165,24 @@ const stremio = {
     try { const j = await getJson(`${base}/catalog/${type}/${id}${extra ? '/' + extra : ''}.json`); catSet(k, j); return j; }
     catch (e) { const c = catGet(k); if (c) return c; throw e; }
   },
-  meta: (base, type, id) => getJson(`${base}/meta/${type}/${encodeURIComponent(id)}.json`),
+  meta: async (base, type, id) => {
+    const k = `stm:${base}|${type}|${id}`;
+    const c = detailGet(k); if (c) return c;
+    const j = await getJson(`${base}/meta/${type}/${encodeURIComponent(id)}.json`);
+    detailSet(k, j); return j;
+  },
+  async streamsFor(base, type, id) {
+    const a = store.addons.find(x => x.base === base);
+    const name = (a && a.manifest && a.manifest.name) || base;
+    const j = await getJson(`${base}/stream/${type}/${encodeURIComponent(id)}.json`, { timeoutMs: 18000, tries: 1 });
+    return (j.streams || []).map(s => ({ ...s, source: name }));
+  },
   async streams(type, id) {
     const jobs = store.addons.filter(a => (a.manifest.resources || []).some(r => (r.name || r) === 'stream')).map(async a => {
-      try { const j = await getJson(`${a.base}/stream/${type}/${encodeURIComponent(id)}.json`); return (j.streams || []).map(s => ({ ...s, source: a.manifest.name })); } catch { return []; }
+      try { const j = await getJson(`${a.base}/stream/${type}/${encodeURIComponent(id)}.json`, { timeoutMs: 18000, tries: 1 }); return (j.streams || []).map(s => ({ ...s, source: a.manifest.name })); } catch { return []; }
     });
-    return (await Promise.all(jobs)).flat();
+    const res = await Promise.allSettled(jobs);
+    return res.flatMap(r => r.status === 'fulfilled' ? r.value : []);
   }
 };
 
@@ -211,7 +243,7 @@ const nuvioRawRepo = (url) => {
   return { github: false, url: u };
 };
 const nuvioManifestList = (manifest) => Array.isArray(manifest) ? manifest : (manifest?.scrapers || manifest?.providers || manifest?.plugins || []);
-const nuvioTypeAliases = (type) => type === 'series' || type === 'tv' ? ['tv', 'series'] : ['movie'];
+const nuvioTypeAliases = (type) => (type === 'series' || type === 'tv' || type === 'anime') ? ['tv', 'series', 'anime', 'show'] : ['movie'];
 
 const nuvio = {
   async addRepo(input) {
@@ -368,13 +400,31 @@ const nuvio = {
     save(); return config;
   },
 
+  tmdbCache: new Map(),
   async tmdbFor(rawId, type) {
     if (/^tmdb:/i.test(rawId)) return rawId.slice(5).split(':')[0];
     if (/^\d+$/.test(rawId)) return rawId;
+    const ck = `${type}:${rawId}`;
+    if (nuvio.tmdbCache.has(ck)) return nuvio.tmdbCache.get(ck);
     const j = await tmdbGet(`/find/${encodeURIComponent(rawId)}`, { external_source: 'imdb_id' });
     const rows = (type === 'movie' ? j.movie_results : j.tv_results) || [];
     if (!rows[0]) throw new Error(`TMDB could not resolve IMDb ID ${rawId}`);
-    return String(rows[0].id);
+    const tid = String(rows[0].id);
+    nuvio.tmdbCache.set(ck, tid);
+    return tid;
+  },
+
+  async runOne(base, scraperId, type, rawId) {
+    const parts = String(rawId || '').split(':');
+    const isTmdb = /^tmdb$/i.test(parts[0]);
+    const rawBaseId = isTmdb ? `tmdb:${parts[1]}` : parts[0];
+    const season = isTmdb ? parts[2] : parts[1], episode = isTmdb ? parts[3] : parts[2];
+    const repo = (store.nuvio || []).find(r => r.base === base);
+    const sc = repo?.scrapers?.find(x => x.id === scraperId);
+    if (!sc || !sc.installed) return [];
+    const tmdbId = await nuvio.tmdbFor(rawBaseId, type === 'movie' ? 'movie' : 'tv');
+    const providerType = type === 'movie' ? 'movie' : 'tv';
+    return nuvio.run(repo.base, sc, tmdbId, providerType, season ? Number(season) : undefined, episode ? Number(episode) : undefined);
   },
 
   async streams(type, rawId) {
@@ -438,9 +488,9 @@ const handlers = {
     if ('tmdbKey' in s && s.tmdbKey !== had) { try { delete store.settings.tmdbDead; } catch {} logInfo('TMDB key changed — dead-key list cleared, TMDB will be retried.'); }
     save(); return store.settings; },
   'remove': (kind, key) => { const k = { addon: ['addons', 'base'], scraper: ['scrapers', 'name'], nuvio: ['nuvio', 'base'], cs3: ['cs3', 'url'], hikari: ['hikari', 'url'] }[kind]; if (!k) throw new Error('Unknown item type: ' + kind); store[k[0]] = (store[k[0]] || []).filter(x => x[k[1]] !== key); save(); return store; },
-  'stremio:add': stremio.add, 'stremio:catalog': stremio.catalog, 'stremio:meta': stremio.meta, 'stremio:streams': stremio.streams,
+  'stremio:add': stremio.add, 'stremio:catalog': stremio.catalog, 'stremio:meta': stremio.meta, 'stremio:streams': stremio.streams, 'stremio:streamsFor': stremio.streamsFor,
   'hikari:add': hikari.add, 'hikari:search': hikari.search, 'hikari:episodes': hikari.episodes, 'hikari:streams': hikari.streams,
-  'nuvio:add': nuvio.addRepo, 'nuvio:install': nuvio.install, 'nuvio:uninstall': nuvio.uninstall, 'nuvio:streams': nuvio.streams, 'nuvio:settings:get': nuvio.getSettings, 'nuvio:settings:set': nuvio.setSettings,
+  'nuvio:add': nuvio.addRepo, 'nuvio:install': nuvio.install, 'nuvio:uninstall': nuvio.uninstall, 'nuvio:streams': nuvio.streams, 'nuvio:runOne': nuvio.runOne, 'nuvio:settings:get': nuvio.getSettings, 'nuvio:settings:set': nuvio.setSettings,
   'cs3:add': cs3.addRepo, 'cs3:install': cs3.install,
   'player:headers': (url, headers) => { try { streamHeaders.set(new URL(url).origin, headers || {}); } catch {} return true; },
   // Profiles: swap the active store file. A missing file = brand-new user.
@@ -587,6 +637,7 @@ const handlers = {
   },
   'open:external': (u) => shell.openExternal(u),
   'cache:get': (k) => catGet(k),
+  'cache:getMany': (keys) => { const out = {}; for (const k of (keys || [])) out[k] = catGet(k); return out; },
 };
 
 let playerOpen = false;
@@ -620,6 +671,8 @@ Object.assign(handlers, {
   },
   // One call for the whole detail screen: credits, trailer, backdrops, recommendations, facts.
   'tmdb:full': async (id, type) => {
+    const ck = `tf:${type === 'movie' ? 'movie' : 'tv'}:${id}`;
+    const cached = catGet(ck); if (cached) return cached;
     const key = tmdbKey(), kind = type === 'movie' ? 'movie' : 'tv';
     const base = `https://api.themoviedb.org/3/${kind}/${id}?api_key=${encodeURIComponent(key)}`;
     const [d, c, v, im, rc] = await Promise.all([
@@ -631,7 +684,7 @@ Object.assign(handlers, {
     ]);
     const trailer = ((v.results || []).find(x => x.type === 'Trailer' && x.site === 'YouTube') || (v.results || []).find(x => x.site === 'YouTube'));
     const runtime = type === 'movie' ? (d.runtime || null) : ((d.episode_run_time || [])[0] || null);
-    return {
+    const out = {
       meta: { title: d.title || d.name, poster: tmdbImg(d.poster_path), backdrop: tmdbImg(d.backdrop_path, 'w1280'), rating: d.vote_average,
         year: (d.release_date || d.first_air_date || '').slice(0, 4), overview: d.overview,
         genres: (d.genres || []).map(g => g.name), runtime, release: d.release_date || d.first_air_date || '' },
@@ -649,12 +702,16 @@ Object.assign(handlers, {
       shots: ((im.backdrops || []).slice(0, 15)).map(b => tmdbImg(b.file_path, 'w780')),
       recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
     };
+    catSet(ck, out);
+    return out;
   },
   // Unified detail enrichment: TMDB when a working key exists (user key first,
   // built-in second), otherwise a keyless fallback (IMDb suggest -> Cinemeta)
   // so EVERY title from EVERY extension still gets cast/trailer/backdrops.
   'meta:full': async (name, type, year, imdbId, tmdbId) => {
     const kind = type === 'movie' ? 'movie' : 'tv';
+    const ck = `mf:${kind}:${tmdbId || ''}:${imdbId || ''}:${String(name || '').toLowerCase()}:${year || ''}`;
+    const cached = catGet(ck); if (cached) return cached;
     try {
       let id = (tmdbId != null && /^\d+$/.test(String(tmdbId))) ? Number(tmdbId) : null;
       if (!id && imdbId && /^tt\d+$/i.test(imdbId)) {
@@ -679,7 +736,7 @@ Object.assign(handlers, {
       ]);
         const trailer = ((v.results || []).find(x => x.type === 'Trailer' && x.site === 'YouTube') || (v.results || []).find(x => x.site === 'YouTube'));
         const runtime = type === 'movie' ? (d.runtime || null) : ((d.episode_run_time || [])[0] || null);
-        return {
+        const out = {
           src: 'tmdb', id,
           meta: { title: d.title || d.name, poster: tmdbImg(d.poster_path), backdrop: tmdbImg(d.backdrop_path, 'w1280'), rating: d.vote_average,
             year: (d.release_date || d.first_air_date || '').slice(0, 4), overview: d.overview, genres: (d.genres || []).map(g => g.name), runtime, release: d.release_date || d.first_air_date || '' },
@@ -697,6 +754,8 @@ Object.assign(handlers, {
           shots: ((im.backdrops || []).slice(0, 15)).map(b => tmdbImg(b.file_path, 'w780')),
           recs: ((rc.results || []).slice(0, 12)).map(r => ({ id: r.id, title: r.title || r.name, poster: tmdbImg(r.poster_path, 'w342'), year: (r.release_date || r.first_air_date || '').slice(0, 4), rating: r.vote_average })),
         };
+        catSet(ck, out);
+        return out;
       } catch (e) { logErr('meta:full TMDB path failed:', e.message); }
     // ---- Keyless fallback: IMDb suggest (no key) -> Cinemeta (no key, TMDB-sourced) ----
     logInfo(`meta:full keyless fallback for "${name}" (${type}${year ? ' ' + year : ''})`);
@@ -710,7 +769,7 @@ Object.assign(handlers, {
       const cm = await getJson(`https://v3-cinemeta.strem.io/meta/${type === 'movie' ? 'movie' : 'series'}/${pick.id}.json`);
       const md = cm.meta || {}; if (!md.id) throw new Error('Cinemeta: no meta');
       const vids = Array.isArray(md.videos) ? md.videos : [];
-      return {
+      const out = {
         src: 'cinemeta', id: md.id, imdbId: pick.id,
         meta: { title: md.name, poster: md.poster, backdrop: md.background || md.poster, rating: md.imdbRating ? Number(md.imdbRating) : null,
           year: String(md.year || md.releaseInfo || '').slice(0, 4), overview: md.description, genres: md.genres || [], runtime: parseInt(md.runtime) || null, release: md.releaseInfo || '' },
@@ -722,18 +781,26 @@ Object.assign(handlers, {
         slides: [md.background, md.poster].filter(Boolean), shots: [md.background || md.poster].filter(Boolean),
         recs: [], seasonStills: vids.slice(0, 80).map(v => ({ n: v.episode || v.number, season: v.season, name: v.title || v.name, still: v.thumbnail || '', overview: v.overview || '' })),
       };
+      catSet(ck, out);
+      return out;
     } catch (e2) { logErr('meta:full keyless fallback failed:', e2.message); throw new Error(`No metadata found for "${name}" (${e2.message})`); }
   },
   // Episode stills for a TV season: TMDB when possible, else Cinemeta thumbnails.
   'meta:season': async (tmdbId, season, type, imdbId, name) => {
+    const ck = `ms:${tmdbId || ''}:${imdbId || ''}:${season || 1}`;
+    const cached = catGet(ck); if (cached) return cached;
     try {
       const j = await tmdbGet(`/tv/${tmdbId}/season/${season || 1}`);
-      return (j.episodes || []).map(e => ({ n: e.episode_number, name: e.name, still: tmdbImg(e.still_path, 'w300'), overview: e.overview }));
+      const out = (j.episodes || []).map(e => ({ n: e.episode_number, name: e.name, still: tmdbImg(e.still_path, 'w300'), overview: e.overview }));
+      if (out.length) catSet(ck, out);
+      return out;
     } catch (e) { logErr('meta:season TMDB path failed:', e.message); }
     try {
       const cm = await getJson(`https://v3-cinemeta.strem.io/meta/series/${imdbId}.json`);
       const vids = ((cm.meta || {}).videos || []).filter(v => !season || Number(v.season) === Number(season));
-      return vids.map(v => ({ n: v.episode, name: v.title || v.name, still: v.thumbnail || '', overview: v.overview || '' }));
+      const out = vids.map(v => ({ n: v.episode, name: v.title || v.name, still: v.thumbnail || '', overview: v.overview || '' }));
+      if (out.length) catSet(ck, out);
+      return out;
     } catch { return []; }
   },
 });
@@ -748,11 +815,11 @@ Object.assign(handlers, {
     try { out.csArgs = bundledCsEngineArg(); } catch (e) { out.csErr = e.message; }
     try { out.hkLib = bundledHkLib(); out.hkExists = !!out.hkLib && fs.existsSync(out.hkLib); } catch (e) { out.hkErr = e.message; }
     try { out.dataDir = dataDir(); out.cs3dir = fs.existsSync(path.join(dataDir(), 'cs3')); out.hkdir = fs.existsSync(path.join(dataDir(), 'hikari')); } catch {}
-    out.platform = process.platform; out.tmdbDeadKeys = tmdbDead(); out.tmdbKeyCount = tmdbKeys().length;
+    out.platform = process.platform; out.arch = process.arch; out.tmdbDeadKeys = tmdbDead(); out.tmdbKeyCount = tmdbKeys().length;
     return out;
   },
   // App identity for Settings › Diagnostics.
-  'app:version': () => ({ version: app.getVersion(), electron: process.versions.electron, chrome: process.versions.chrome, node: process.version, platform: process.platform }),
+  'app:version': () => ({ version: app.getVersion(), electron: process.versions.electron, chrome: process.versions.chrome, node: process.version, platform: process.platform, arch: process.arch }),
   // Check GitHub releases for a newer build. Stable = latest release; preview = newest non-draft (may be a prerelease).
   'update:check': async (channel) => {
     const cur = app.getVersion();
@@ -842,7 +909,13 @@ app.whenReady().then(async () => {
   for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, async (_, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (e) { if (!/no match|not found|No .* found|no streams/i.test(e.message || '')) logErr(`[${ch}]`, e.message); return { ok: false, error: e.message }; } });
   logInfo('Hikari started. TMDB keys available:', tmdbKeys().length);
   setupHeaders();
-  const win = new BrowserWindow({ width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#07080b', titleBarStyle: 'hidden', titleBarOverlay: { color: '#07080b', symbolColor: '#e8eaf0', height: 40 }, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
+  const isMac = process.platform === 'darwin';
+  const win = new BrowserWindow({
+    width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#07080b',
+    titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
+    ...(isMac ? { trafficLightPosition: { x: 18, y: 14 } } : { titleBarOverlay: { color: '#07080b', symbolColor: '#e8eaf0', height: 40 } }),
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false }
+  });
   win.setMenuBarVisibility(false); win.loadFile(path.join(__dirname, 'index.html'));
   win.on('close', (e) => { if (playerOpen) { e.preventDefault(); win.webContents.send('player:close'); } });
 });
@@ -860,7 +933,7 @@ handlers['torrent:start'] = async (infoHash, fileIdx, trackers) => {
   return { url: file.streamURL, name: file.name };
 };
 handlers['torrent:stats'] = () => wt ? { down: wt.downloadSpeed, peers: wt.torrents.reduce((n, t) => n + t.numPeers, 0) } : null;
-app.on('before-quit', () => { try { wt && wt.destroy(); } catch {} });
+app.on('before-quit', () => { flushCatCache(); try { wt && wt.destroy(); } catch {} });
 
 // ---- CORS for media (enables audio processing + seek previews), mpv, filler, Discord RPC, watch party, CloudStream bridge ----
 const { spawn } = require('child_process'), os = require('os');
@@ -930,7 +1003,22 @@ async function _csStart() {
     throw new Error('CloudStream engine files are missing from this install — reinstall Hikari. Stremio, Hikari and Nuvio already work.');
   }
   csErr = ''; csBuf = '';
-  const p = spawn(javaBin(), ['@' + args], { cwd: cwd || path.dirname(args), stdio: ['pipe', 'pipe', 'pipe'] }); csProc = p;
+  let launchArgs = args;
+  try {
+    const rawArgs = fs.readFileSync(args, 'utf8');
+    const cpMatch = rawArgs.match(/-cp\s*\r?\n\s*"([^"]+)"/);
+    if (cpMatch) {
+      const entries = cpMatch[1].split(/[;:]/).map(s => s.trim()).filter(Boolean);
+      const baseDir = path.dirname(args);
+      const absCp = entries.map(e => path.isAbsolute(e) ? e : path.resolve(baseDir, e)).join(path.delimiter);
+      const normalized = rawArgs.replace(cpMatch[1], absCp);
+      const runtimeArgs = path.join(dataDir(), 'cs-engine-runtime.args');
+      fs.mkdirSync(dataDir(), { recursive: true });
+      fs.writeFileSync(runtimeArgs, normalized, 'utf8');
+      launchArgs = runtimeArgs;
+    }
+  } catch {}
+  const p = spawn(javaBin(), ['@' + launchArgs], { cwd: cwd || path.dirname(args), stdio: ['pipe', 'pipe', 'pipe'] }); csProc = p;
   p.stdout.setEncoding('utf8');
   p.stdout.on('data', (d) => { csBuf += d; let i; while ((i = csBuf.indexOf('\n')) >= 0) { const line = csBuf.slice(0, i); csBuf = csBuf.slice(i + 1);
     try { const m = JSON.parse(line), w = csPend.get(m.id); if (w) { clearTimeout(w.t); csPend.delete(m.id); m.ok ? w.resolve(m.data) : w.reject(new Error(m.error)); } } catch {} } });
@@ -985,7 +1073,7 @@ function persistCsLive() {
 const csItem = (provider) => (t) => { const j = t.json || {}; return { id: j.url, name: j.name, poster: j.posterUrl, type: /movie/i.test(j.type || '') ? 'movie' : 'series', releaseInfo: provider, src: 'cs:' + provider }; };
 handlers['cs:start'] = csStart;
 handlers['cs:stop'] = () => { csWant = false; if (csProc) csProc.kill(); return true; };
-handlers['cs:status'] = () => ({ running: !!csProc, providers: csProviders, errors: csLoadErrors.slice(-10), err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
+handlers['cs:status'] = () => ({ running: !!csProc, starting: !!csStarting, providers: csProviders, errors: csLoadErrors.slice(-10), err: csErr.split('\n').filter(Boolean).slice(-3).join(' ') });
 handlers['cs:search'] = async (provider, q, page) => (await csCall('search', { provider, query: q, page: Math.max(1, page || 1) })).map(csItem(provider));
 handlers['cs:main'] = async (provider, name, data, horiz, page) => {
   const k = `cs:${provider}|${name}|${data}|${page || 1}`;
@@ -993,11 +1081,15 @@ handlers['cs:main'] = async (provider, name, data, horiz, page) => {
   catch (e) { const c = catGet(k); if (c) return c; throw e; }
 };
 handlers['cs:details'] = async (provider, url) => {
+  const dk = `csd:${provider}|${url}`;
+  const cached = detailGet(dk); if (cached) return cached;
   const d = await csCall('details', { provider, url }); if (!d) throw new Error('Provider returned no details'); const j = d.json || {}; let list = [];
   if (Array.isArray(j.episodes)) list = j.episodes; else if (j.episodes && typeof j.episodes === 'object') for (const [k, v] of Object.entries(j.episodes)) list.push(...(v || []).map(e => ({ ...e, _dub: k })));
   const eps = list.map(e => ({ id: e.data, image: e.posterUrl || null, title: `${e.season != null ? 'S' + e.season : ''}${e.episode != null ? 'E' + e.episode : ''} ${e.name || ''}${e._dub ? ' · ' + e._dub : ''}`.trim() || 'Episode' }));
   if (!eps.length && j.dataUrl) eps.push({ id: j.dataUrl, title: j.name });
-  return { meta: { name: j.name, poster: j.posterUrl, description: j.plot, year: j.year, genres: j.tags || [], type: /movie/i.test(j.type || '') ? 'movie' : 'series' }, eps };
+  const out = { meta: { name: j.name, poster: j.posterUrl, description: j.plot, year: j.year, genres: j.tags || [], type: /movie/i.test(j.type || '') ? 'movie' : 'series' }, eps };
+  detailSet(dk, out);
+  return out;
 };
 handlers['cs:links'] = async (provider, data) => {
   const r = await csCall('links', { provider, data }, 120000), subs = (r.subs || []).map(s => ({ url: s.url, lang: s.lang || 'Sub' }));
@@ -1281,19 +1373,19 @@ function persistHkLive() {
   } catch {}
 }
 // Load `.cs3` files extracted from Hikari jars into the running CS engine.
-let bridging = false;
-async function bridgeCs3ToCs(paths) {
+let bridgeQueue = Promise.resolve();
+function bridgeCs3ToCs(paths) {
   const fresh = (paths || []).filter(p => p && fs.existsSync(p));
-  if (!fresh.length || bridging) return;
-  bridging = true;
-  try {
+  if (!fresh.length) return bridgeQueue;
+  bridgeQueue = bridgeQueue.then(async () => {
     await csStart();
     for (const f of fresh) {
       try { await csCall('plugin', { path: f, trust: true /* universal Thread fix: never block on Disallowed java.lang.Thread (bridge also auto-retries) */ }, 120000); }
       catch (e) { logErr('bridged cs3 load failed', path.basename(f), e.message); }
     }
     try { csProviders = await csCall('providers'); persistCsLive(); } catch {}
-  } finally { bridging = false; }
+  }).catch(e => logErr('bridgeCs3ToCs failed:', e.message));
+  return bridgeQueue;
 }
 // CloudStream engine's lib dir (cloudstream3 runtime the hk bridge needs on
 // its classpath). Null when the engine bundle is missing.
@@ -1349,7 +1441,7 @@ async function _hkStart() {
 const hkItem = (provider) => (m) => { keep(hkMedia, provider + '|' + m.id, m); return { id: m.id, name: m.title, poster: m.posterUrl, type: m.type === 'MOVIE' ? 'movie' : 'series', releaseInfo: m.year || provider, src: 'hk:' + provider }; };
 handlers['hk:start'] = hkStart;
 handlers['hk:stop'] = () => { hkWant = false; if (hkProc) hkProc.kill(); return true; };
-handlers['hk:status'] = () => ({ running: !!hkProc, providers: hkProviders, errors: hkErrors, err: hkErr.split('\n').filter(Boolean).slice(-3).join(' ') });
+handlers['hk:status'] = () => ({ running: !!hkProc, starting: !!hkStarting, providers: hkProviders, errors: hkErrors, err: hkErr.split('\n').filter(Boolean).slice(-3).join(' ') });
 handlers['hk:add'] = async (url) => {
   let u = url.trim(); const gh = u.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)\/?$/);
   if (gh) u = `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/builds/repo-desktop.json`;
@@ -1396,12 +1488,16 @@ handlers['hk:catalog'] = async (provider, catalogId, page) => {
 };
 handlers['hk:search'] = async (provider, q, page) => (await hkCall('search', { provider, query: q, page: Math.max(1, page || 1) })).map(hkItem(provider));
 handlers['hk:details'] = async (provider, mediaId) => {
+  const dk = `hkd:${provider}|${mediaId}`;
+  const cached = detailGet(dk); if (cached) return cached;
   const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };
   const meta = await hkCall('meta', { provider, media: m }); keep(hkMedia, provider + '|' + mediaId, meta);
   const eps = await hkCall('episodes', { provider, media: meta });
   const list = (eps || []).map(e => { const eid = `${e.season}:${e.number}:${e.id}`; keep(hkEps, `${provider}|${mediaId}|${eid}`, e); return { id: eid, title: `S${e.season}E${e.number}${e.name ? ' · ' + e.name : ''}`, image: e.image || null }; });
   if (!list.length) list.push({ id: '__single__', title: meta.title || 'Play' });
-  return { meta: { name: meta.title, poster: meta.posterUrl, description: meta.overview, year: meta.year, genres: meta.genres || [], type: meta.type === 'MOVIE' ? 'movie' : 'series' }, eps: list };
+  const out = { meta: { name: meta.title, poster: meta.posterUrl, description: meta.overview, year: meta.year, genres: meta.genres || [], type: meta.type === 'MOVIE' ? 'movie' : 'series' }, eps: list };
+  detailSet(dk, out);
+  return out;
 };
 handlers['hk:streams'] = async (provider, mediaId, eid) => {
   const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };

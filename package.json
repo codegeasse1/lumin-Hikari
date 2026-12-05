@@ -1,11 +1,14 @@
 {
   "name": "hikari-desktop",
-  "version": "1.6.23",
+  "version": "1.6.24",
   "description": "Universal streaming desktop client: Stremio addons, Nuvio scrapers, Hikari scrapers, CloudStream repos",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder"
+    "dist": "electron-builder",
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux",
+    "dist:mac": "electron-builder --mac"
   },
   "dependencies": {
     "cheerio": "^1.0.0",
@@ -25,11 +28,12 @@
   "build": {
     "appId": "app.lumen.desktop",
     "productName": "Hikari",
+    "directories": {
+      "buildResources": "build"
+    },
     "files": [
       "src/**/*",
-      "node_modules/hls.js/dist/hls.min.js",
       "node_modules/**/*",
-      "src/shaders/**",
       "cloudstream-bridge/**",
       "hikari-runner/build/install/**",
       "cs-engine/**/*",
@@ -44,17 +48,34 @@
     ],
     "win": {
       "target": [
-        "nsis",
-        "msi"
+        { "target": "nsis", "arch": ["x64", "ia32"] },
+        { "target": "msi", "arch": ["x64"] },
+        { "target": "zip", "arch": ["x64", "ia32"] }
       ],
-      "artifactName": "lumin-Hikari-${version}.${ext}",
-      "icon": "icon.ico"
+      "artifactName": "lumin-Hikari-${version}-win-${arch}.${ext}",
+      "icon": "build/icon.ico"
     },
     "linux": {
-      "target": "AppImage"
+      "target": [
+        { "target": "AppImage", "arch": ["x64", "arm64", "armv7l"] },
+        { "target": "deb", "arch": ["x64", "arm64", "armv7l"] },
+        { "target": "tar.gz", "arch": ["x64", "arm64", "armv7l"] }
+      ],
+      "category": "AudioVideo;Video",
+      "artifactName": "lumin-Hikari-${version}-linux-${arch}.${ext}",
+      "icon": "build/icon.png",
+      "maintainer": "codegeasse1"
     },
     "mac": {
-      "target": "dmg"
+      "target": [
+        { "target": "dmg", "arch": ["x64", "arm64"] },
+        { "target": "zip", "arch": ["x64", "arm64"] }
+      ],
+      "category": "public.app-category.entertainment",
+      "artifactName": "lumin-Hikari-${version}-mac-${arch}.${ext}",
+      "icon": "build/icon.png",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
     },
     "npmRebuild": false
   },
