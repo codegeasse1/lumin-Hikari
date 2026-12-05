@@ -101,7 +101,7 @@ h2{font-size:19px;font-weight:700;letter-spacing:-.02em;margin:30px 0 14px}
 .dx-search{background:#ffffff12;border:1px solid #ffffff26;border-radius:12px;padding:11px 15px;width:220px;outline:0;color:#fff}.dx-search:focus{border-color:var(--acc2)}
 .dx-pill,.dx-link{background:#ffffff12;border:1px solid #ffffff26;border-radius:12px;padding:11px 18px;font-weight:700;cursor:pointer;color:#fff;transition:.2s}
 .dx-pill:hover,.dx-link:hover{background:#ffffff24}.dx-link{margin-left:auto;background:none;border:0}
-.dx-car{display:flex;gap:20px;overflow-x:auto;padding:4px 2px 18px;scroll-snap-type:x proximity}.dx-car>*{scroll-snap-align:start;flex:none}
+.dx-car{display:flex;gap:20px;overflow-x:auto;overflow-y:hidden;padding:4px 2px 18px;scroll-snap-type:x proximity}.dx-car>*{scroll-snap-align:start;flex:none}
 .dx-ep{width:clamp(320px,30vw,470px);height:clamp(230px,22vw,320px);border-radius:24px;border:1px solid #ffffff22;background:#12151f center/cover no-repeat;position:relative;overflow:hidden;cursor:pointer;text-align:left;color:#fff;padding:0;transition:.28s var(--ease)}
 .dx-ep:before{content:"";position:absolute;inset:0;background:linear-gradient(0deg,#06070bf5 4%,#06070b85 42%,#0000 78%)}
 .dx-ep:hover{transform:translateY(-6px);border-color:#7c5cffb0;box-shadow:0 26px 54px -22px #7c5cffaa}

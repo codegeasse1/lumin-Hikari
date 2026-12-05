@@ -253,6 +253,8 @@ async function viewHome() {
     }
   }
   v.onscroll = null;
+  v.scrollTop = 0;
+  v.style.overflowY = 'auto';
   try { clearInterval(homePoll); } catch {} homePoll = null;
   const provs = installedProviders();
   const sel = selProv();
@@ -487,7 +489,7 @@ async function viewHome() {
     try { rows.querySelectorAll(`[data-pending="${CSS.escape(pendKey)}"]`).forEach(n => n.remove()); } catch {}
     if (rows.querySelector(`[data-prow="${CSS.escape(pendKey)}"]`)) return; // already showing something (cache) for this provider
     const cfN = cfNameOfPend(pendKey) || String(titleHtml || '').replace(/<[^>]*>/g, '').trim().split(/\s+/).pop();
-    rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span>${cfN ? `<button class="btn sm ghost" data-cfverify="${esc(cfN)}" title="Cloudflare check for ${esc(cfN)}">🌐 Verify</button>` : ''}<button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}<br><small>Cloudflare? Tap 🌐 Verify, solve, close the window.</small></div></div>`);
+    rows.insertAdjacentHTML('beforeend', `<div data-rowwrap="${rowKeyFor(rowKey)}" data-prow="${esc(pendKey)}"><div class="rowhead"><h2><span class="racc"></span>${titleHtml}</h2><span class="sp"></span>${cfN ? `<button class="btn sm ghost" data-cfverify="${esc(cfN)}" title="Cloudflare / login check for ${esc(cfN)}">🌐 Verify</button>` : ''}<button class="btn sm ghost" data-retryeng="${esc(pendKey.split(':')[0])}">Retry</button></div><div class="empty">Couldn't load: ${esc(String(msg || 'unknown error').slice(0, 180))}<br><small>Cloudflare or login required? Tap 🌐 Verify, complete it, then close the window.</small></div></div>`);
     const target = rows.lastElementChild;
     if (target) { bindRetry(target); bindCfVerify(target); }
   };
@@ -739,8 +741,23 @@ async function openProvDialog() {
     $('.ptabs').querySelectorAll('button').forEach(b => b.onclick = () => { typeF = typeF === b.dataset.t ? '' : b.dataset.t; render(); });
     const pq = $('#provq'); if (pq) pq.oninput = () => { provQ = pq.value.trim().toLowerCase(); document.querySelectorAll('.provgrid .provcard').forEach(c => { const b = c.querySelector('b'); c.style.display = !provQ || (b && b.textContent.toLowerCase().includes(provQ)) ? '' : 'none'; }); };
     const mt = $('#multit'); if (mt) mt.onchange = guard(async () => { await api('settings:set', { multiFeed: mt.checked }); await refresh(); render(); });
-    $('.sheet').querySelectorAll('[data-sel]').forEach(b => b.onclick = guard(async () => { await api('settings:set', forSearch ? { searchProv: b.dataset.sel } : { selProv: b.dataset.sel }); await refresh(); modal.hidden = true; (views[tab === 'search' ? 'search' : 'home'] || views.home)(); }));
-    $('#provsave').onclick = async () => { modal.hidden = true; await refresh(); (views[tab === 'search' ? 'search' : 'home'] || views.home)(); };
+    $('.sheet').querySelectorAll('[data-sel]').forEach(b => b.onclick = guard(async () => {
+      try { document.activeElement && document.activeElement.blur(); } catch {}
+      await api('settings:set', forSearch ? { searchProv: b.dataset.sel } : { selProv: b.dataset.sel });
+      await refresh();
+      if (!forSearch) homeAlive = null;
+      modal.hidden = true;
+      const vw = $('#view'); if (vw) { vw.scrollTop = 0; vw.style.overflowY = 'auto'; }
+      (views[tab === 'search' ? 'search' : 'home'] || views.home)();
+    }));
+    $('#provsave').onclick = async () => {
+      try { document.activeElement && document.activeElement.blur(); } catch {}
+      modal.hidden = true;
+      await refresh();
+      if (!forSearch) homeAlive = null;
+      const vw = $('#view'); if (vw) { vw.scrollTop = 0; vw.style.overflowY = 'auto'; }
+      (views[tab === 'search' ? 'search' : 'home'] || views.home)();
+    };
     if (multi) renderFeed();
   };
   const renderFeed = () => {
@@ -1623,11 +1640,17 @@ function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
       }
       if (gen !== window.__playGen) return reject(new Error('superseded'));
       if (!item.url) return reject(new Error(item.infoHash ? 'Torrent has no playable file' : 'Stream has no playable URL'));
+      // Stop any previously playing media BEFORE loading/preparing the new server so old audio/video never bleeds through.
+      stopCurrentMedia();
+      $('#player').hidden = false; $('#ptitle').textContent = title || '';
+      api('player:state', true).catch(() => {});
+      ploadShow(bg, title, `Extracting ${item.source || 'server'}…`);
       const hdr = item.headers || (item.behaviorHints && item.behaviorHints.proxyHeaders && item.behaviorHints.proxyHeaders.request);
       if (hdr) await api('player:headers', item.url, hdr).catch(() => {});
+      const prep = await api('player:prepare', { url: item.url, headers: hdr, behaviorHints: item.behaviorHints, isM3u8: !!item.isM3u8, type: item.type }).catch(() => null);
       if (gen !== window.__playGen) return reject(new Error('superseded'));
-      // Stop any previously playing media BEFORE loading the new server so old audio/video never bleeds through.
-      stopCurrentMedia();
+      const playUrl = (prep && prep.url) || item.url;
+      const isHls = prep ? !!prep.isHls : (!!item.isM3u8 || /\.m3u8|m3u8/i.test(playUrl));
       const my = gen;
       let to = null;
       const cleanup = (destroyOnFail) => {
@@ -1641,26 +1664,24 @@ function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
       const ok = () => { if (my !== window.__playGen) return; cleanup(false); resolve(true); };
       const onErr = () => fail(new Error('Playback error — trying next server'));
       const onHlsErr = (_, d) => { if (d && d.fatal) fail(new Error('Playback error: ' + d.details)); };
-      $('#player').hidden = false; $('#ptitle').textContent = title || '';
-      api('player:state', true).catch(() => {});
       ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
       // Start subtitles in parallel so slow subtitle downloads never stall playback or eat the server timeout.
       setupSubs(item, (window.__playerCtx && window.__playerCtx.gen === gen && window.__playerCtx.servers) || [item], gen).catch(() => {});
-      to = setTimeout(() => fail(new Error('Timed out — trying next server')), fuseMs || 18000);
+      to = setTimeout(() => fail(new Error('Timed out — trying next server')), fuseMs || 22000);
       vid.addEventListener('playing', ok, { once: true });
       vid.addEventListener('error', onErr, { once: true });
       if (startPos > 5) {
         const seekStart = () => { if (my === window.__playGen) { try { vid.currentTime = startPos; } catch {} } };
         vid.addEventListener('loadedmetadata', seekStart, { once: true });
       }
-      if (/\.m3u8|m3u8/i.test(item.url) && typeof Hls !== 'undefined' && Hls.isSupported()) {
-        hls = new Hls({ maxLogLevel: 60 });
+      if (isHls && typeof Hls !== 'undefined' && Hls.isSupported()) {
+        hls = new Hls({ maxLogLevel: 60, manifestLoadingTimeOut: 20000, levelLoadingTimeOut: 20000, fragLoadingTimeOut: 25000, manifestLoadingMaxRetry: 2, levelLoadingMaxRetry: 2, fragLoadingMaxRetry: 3 });
         hls.on(Hls.Events.ERROR, onHlsErr);
         try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {}
         try { hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setTimeout(syncAudBtn, 400)); } catch {}
-        hls.loadSource(item.url); hls.attachMedia(vid);
+        hls.loadSource(playUrl); hls.attachMedia(vid);
       } else {
-        try { vid.src = item.url; } catch (e) { return fail(e); }
+        try { vid.src = playUrl; } catch (e) { return fail(e); }
       }
       setupQualMenu();
       try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
@@ -1724,7 +1745,7 @@ async function playFromList(list, idx, title, meta, eps, epIdx, genOpt, startPos
     ploadShow(bg, title, `Trying ${srcOf(ps) || 'server'}…`);
     ctx.tried[p] = true;
     try {
-      await tryPlayOnce(ps, title, bg, gen, startPos || 0, 20000);
+      await tryPlayOnce(ps, title, bg, gen, startPos || 0, 25000);
       if (gen !== window.__playGen) return;
       win(ps); return;
     } catch (e) {

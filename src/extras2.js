@@ -84,6 +84,31 @@ document.addEventListener('keydown', (e) => { if (!pl.hidden || /INPUT|TEXTAREA|
   const r = cards[cur].getBoundingClientRect(); let best = null;
   if (e.key === 'ArrowRight') best = cards[cur + 1]; else if (e.key === 'ArrowLeft') best = cards[cur - 1]; else { const dir = e.key === 'ArrowDown' ? 1 : -1, cand = cards.filter(c => dir * (c.getBoundingClientRect().top - r.top) > 20); cand.sort((a, b) => Math.abs(a.getBoundingClientRect().top - r.top) - Math.abs(b.getBoundingClientRect().top - r.top) || Math.abs(a.getBoundingClientRect().left - r.left) - Math.abs(b.getBoundingClientRect().left - r.left)); best = cand[0]; }
   if (best) { best.focus(); best.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' }); } });
-let ds = null; document.addEventListener('mousedown', (e) => { const r = e.target.closest('.row'); if (r) ds = { r, x: e.clientX, l: r.scrollLeft, moved: false }; });
-addEventListener('mousemove', (e) => { if (ds) { const d = e.clientX - ds.x; if (Math.abs(d) > 5) ds.moved = true; ds.r.scrollLeft = ds.l - d; } }); addEventListener('mouseup', () => setTimeout(() => ds = null, 0));
-document.addEventListener('click', (e) => { if (ds && ds.moved) { e.stopPropagation(); e.preventDefault(); } }, true);
+let ds = null, dsJustDragged = false;
+document.addEventListener('dragstart', (e) => { if (e.target && e.target.closest && e.target.closest('.row')) e.preventDefault(); });
+document.addEventListener('mousedown', (e) => {
+  if (e.button !== 0 || e.target.closest('button,input,select,textarea,a')) return;
+  const r = e.target.closest('.row');
+  if (r) ds = { r, x: e.clientX, l: r.scrollLeft, moved: false };
+});
+addEventListener('mousemove', (e) => {
+  if (!ds) return;
+  if ((e.buttons & 1) === 0) { ds = null; return; }
+  const d = e.clientX - ds.x;
+  if (Math.abs(d) > 6) ds.moved = true;
+  if (ds.moved) ds.r.scrollLeft = ds.l - d;
+});
+const clearDrag = () => {
+  if (ds && ds.moved) { dsJustDragged = true; setTimeout(() => { dsJustDragged = false; }, 50); }
+  ds = null;
+};
+addEventListener('mouseup', clearDrag);
+addEventListener('blur', clearDrag);
+document.addEventListener('mouseleave', clearDrag);
+document.addEventListener('click', (e) => {
+  if (dsJustDragged && e.target && e.target.closest && e.target.closest('.row')) {
+    dsJustDragged = false;
+    e.stopPropagation();
+    e.preventDefault();
+  }
+}, true);

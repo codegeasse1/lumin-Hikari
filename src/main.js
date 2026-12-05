@@ -17,7 +17,8 @@ const load = () => { try { const saved = JSON.parse(fs.readFileSync(storeFile(),
   try { for (const r of store.hikari || []) for (const p of r.plugins || []) { if (!p.installed && fs.existsSync(path.join(dataDir(), 'hikari', String(p.name).replace(/[^\w.-]+/g, '_') + '.jar'))) p.installed = true; } } catch {}
 };
 const save = () => fs.writeFileSync(storeFile(), JSON.stringify(store, null, 2));
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+const CHROME_VER = process.versions.chrome || '130.0.0.0';
+const UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_VER} Safari/537.36`;
 const TMDB_DEFAULT_KEY = '8265bd1679663a7ea12ac168da252d2c8';
 const TMDB_BUILTINS = ['68e094699525b18a70bab2f86b1fa706', '439c478a771f35c05022f9feabcca01c'];
 // ---- App log (Settings viewer + save-as-txt). Ring buffer, survives tab switches. ----
@@ -473,12 +474,272 @@ const cs3 = {
   }
 };
 
-// ---- Player header injection ----
+// ---- Player header injection + Universal Local Stream Proxy (redirects, headers, cookies, disguised HLS, embed extraction) ----
 const streamHeaders = new Map();
 function setupHeaders() {
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (d, cb) => {
     try { const h = streamHeaders.get(new URL(d.url).origin); if (h) Object.assign(d.requestHeaders, h); } catch {}
     cb({ requestHeaders: d.requestHeaders });
+  });
+}
+
+const nodeHttp = require('http'), nodeHttps = require('https');
+const insecureHttpsAgent = new nodeHttps.Agent({ rejectUnauthorized: false, keepAlive: true });
+const insecureHttpAgent = new nodeHttp.Agent({ keepAlive: true });
+const proxySessions = new Map();
+let proxyServer = null, proxyPort = 0;
+
+const b64uEnc = (s) => Buffer.from(String(s), 'utf8').toString('base64url');
+const b64uDec = (s) => Buffer.from(String(s), 'base64url').toString('utf8');
+const cleanReqHeaders = (raw) => {
+  const out = {};
+  for (const [k, v] of Object.entries(raw || {})) {
+    if (!k || v == null) continue;
+    const kl = k.toLowerCase();
+    if (kl === 'host' || kl === 'content-length' || kl === 'connection' || kl === 'accept-encoding') continue;
+    out[k] = String(v).replace(/[\r\n]/g, '');
+  }
+  if (!Object.keys(out).some(k => k.toLowerCase() === 'user-agent')) out['User-Agent'] = UA;
+  return out;
+};
+
+async function cookiesForUrl(targetUrl) {
+  try {
+    const c1 = await cfSes().cookies.get({ url: targetUrl }).catch(() => []);
+    const c2 = await session.defaultSession.cookies.get({ url: targetUrl }).catch(() => []);
+    const map = new Map();
+    for (const c of [...c2, ...c1]) if (c && c.name) map.set(c.name, c.value);
+    return [...map.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+  } catch { return ''; }
+}
+
+function fetchUpstream(targetUrl, hdrs, rangeHeader, maxRedirects = 8, method = 'GET') {
+  return new Promise((resolve, reject) => {
+    let curUrl = targetUrl;
+    let hops = 0;
+    const cookieJar = new Map();
+    const step = (u) => {
+      let parsed;
+      try { parsed = new URL(u); } catch (e) { return reject(e); }
+      const isHttps = parsed.protocol === 'https:';
+      const mod = isHttps ? nodeHttps : nodeHttp;
+      const reqHeaders = { ...hdrs };
+      if (rangeHeader) reqHeaders['Range'] = rangeHeader;
+      if (cookieJar.size) {
+        const extra = [...cookieJar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+        const existingKey = Object.keys(reqHeaders).find(k => k.toLowerCase() === 'cookie');
+        reqHeaders[existingKey || 'Cookie'] = existingKey ? `${reqHeaders[existingKey]}; ${extra}` : extra;
+      }
+      const req = mod.request(parsed, {
+        method,
+        headers: reqHeaders,
+        agent: isHttps ? insecureHttpsAgent : insecureHttpAgent,
+        timeout: 25000,
+      }, (res) => {
+        const sc = res.headers['set-cookie'];
+        if (Array.isArray(sc)) {
+          for (const line of sc) {
+            const pair = String(line).split(';')[0];
+            const eq = pair.indexOf('=');
+            if (eq > 0) cookieJar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+          }
+        }
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && hops < maxRedirects) {
+          res.resume();
+          hops++;
+          try { curUrl = new URL(res.headers.location, u).href; } catch (e) { return reject(e); }
+          return step(curUrl);
+        }
+        resolve({ res, req, finalUrl: curUrl });
+      });
+      req.on('timeout', () => { req.destroy(new Error('Upstream timeout')); });
+      req.on('error', reject);
+      req.end();
+    };
+    step(curUrl);
+  });
+}
+
+function rewriteM3u8(text, baseUrl, tok) {
+  const wrap = (ref) => {
+    if (!ref || /^(data:|blob:)/i.test(ref)) return ref;
+    try {
+      const abs = new URL(ref, baseUrl).href;
+      return `http://127.0.0.1:${proxyPort}/p?t=${encodeURIComponent(tok)}&u=${b64uEnc(abs)}`;
+    } catch { return ref; }
+  };
+  return String(text || '').split(/\r?\n/).map(line => {
+    const tr = line.trim();
+    if (!tr) return line;
+    if (tr.startsWith('#')) {
+      return line.replace(/URI="([^"]+)"/gi, (_, u) => `URI="${wrap(u)}"`);
+    }
+    return wrap(tr);
+  }).join('\n');
+}
+
+async function ensureStreamProxy() {
+  if (proxyServer && proxyPort) return proxyPort;
+  proxyServer = nodeHttp.createServer(async (clientReq, clientRes) => {
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, Content-Type',
+    };
+    if (clientReq.method === 'OPTIONS') { clientRes.writeHead(204, cors); return clientRes.end(); }
+    try {
+      const u = new URL(clientReq.url, `http://127.0.0.1:${proxyPort}`);
+      if (u.pathname !== '/p') { clientRes.writeHead(404, cors); return clientRes.end('Not found'); }
+      const tok = u.searchParams.get('t'), encU = u.searchParams.get('u');
+      const sess = proxySessions.get(tok);
+      if (!sess || !encU) { clientRes.writeHead(404, cors); return clientRes.end('Invalid stream session'); }
+      const targetUrl = b64uDec(encU);
+      const hdrs = { ...sess.headers };
+      if (!Object.keys(hdrs).some(k => k.toLowerCase() === 'cookie')) {
+        const ck = await cookiesForUrl(targetUrl);
+        if (ck) hdrs['Cookie'] = ck;
+      }
+      const reqMethod = clientReq.method === 'HEAD' ? 'HEAD' : 'GET';
+      const { res: upRes, req: upReq, finalUrl } = await fetchUpstream(targetUrl, hdrs, clientReq.headers.range, 8, reqMethod);
+      let aborted = false;
+      clientReq.on('close', () => { aborted = true; try { upReq.destroy(); } catch {} });
+      if (reqMethod === 'HEAD') {
+        const outHdr = { ...cors };
+        for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+          if (upRes.headers[k] != null) outHdr[k] = upRes.headers[k];
+        }
+        try { upReq.destroy(); } catch {}
+        clientRes.writeHead(upRes.statusCode || 200, outHdr);
+        return clientRes.end();
+      }
+      const ct = String(upRes.headers['content-type'] || '').toLowerCase();
+      const looksM3u8 = /mpegurl|m3u8/i.test(ct) || /\.m3u8(\?|$)/i.test(finalUrl);
+      const peekFirst = !looksM3u8 && (upRes.statusCode === 200 || upRes.statusCode === 206) && (!ct || /text|octet|plain|unknown|json|css|javascript/i.test(ct));
+      if (looksM3u8 || peekFirst) {
+        const chunks = [];
+        let total = 0, decidedStream = false;
+        const flushAsPipe = (firstBuf) => {
+          decidedStream = true;
+          upRes.removeAllListeners('data');
+          upRes.removeAllListeners('end');
+          const outHdr = { ...cors };
+          for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+            if (upRes.headers[k] != null) outHdr[k] = upRes.headers[k];
+          }
+          clientRes.writeHead(upRes.statusCode || 200, outHdr);
+          if (firstBuf && firstBuf.length) clientRes.write(firstBuf);
+          upRes.pipe(clientRes);
+        };
+        upRes.on('data', (chunk) => {
+          if (aborted || decidedStream) return;
+          chunks.push(chunk); total += chunk.length;
+          if (peekFirst && total >= 64) {
+            const head = Buffer.concat(chunks).toString('utf8', 0, 64).replace(/^\uFEFF/, '');
+            if (!/^\s*#EXTM3U/i.test(head)) {
+              upRes.pause();
+              const buf = Buffer.concat(chunks);
+              chunks.length = 0;
+              flushAsPipe(buf);
+              upRes.resume();
+              return;
+            }
+          }
+          if (total > 4 * 1024 * 1024) {
+            upRes.pause();
+            const buf = Buffer.concat(chunks);
+            chunks.length = 0;
+            flushAsPipe(buf);
+            upRes.resume();
+          }
+        });
+        upRes.on('end', () => {
+          if (aborted || decidedStream) return;
+          const raw = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
+          if (looksM3u8 || /^\s*#EXTM3U/i.test(raw)) {
+            const rewritten = rewriteM3u8(raw, finalUrl, tok);
+            clientRes.writeHead(200, { ...cors, 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+            clientRes.end(rewritten);
+          } else {
+            const outHdr = { ...cors };
+            for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+              if (upRes.headers[k] != null) outHdr[k] = upRes.headers[k];
+            }
+            clientRes.writeHead(upRes.statusCode || 200, outHdr);
+            clientRes.end(Buffer.from(raw, 'utf8'));
+          }
+        });
+        upRes.on('error', () => { if (!clientRes.headersSent) { clientRes.writeHead(502, cors); clientRes.end(); } });
+        return;
+      }
+      const outHdr = { ...cors };
+      for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+        if (upRes.headers[k] != null) outHdr[k] = upRes.headers[k];
+      }
+      clientRes.writeHead(upRes.statusCode || 200, outHdr);
+      upRes.pipe(clientRes);
+    } catch (e) {
+      if (!clientRes.headersSent) { clientRes.writeHead(502, cors); clientRes.end(String(e.message || e)); }
+    }
+  });
+  await new Promise((res) => proxyServer.listen(0, '127.0.0.1', res));
+  proxyPort = proxyServer.address().port;
+  return proxyPort;
+}
+
+function embedCapture(url, headers = {}, timeoutMs = 12000) {
+  const ses = cfSes();
+  const win = new BrowserWindow({ show: false, width: 1280, height: 800, webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
+  try { win.webContents.setAudioMuted(true); } catch {}
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (hit) => {
+      if (done) return; done = true;
+      clearTimeout(to);
+      try { win.destroy(); } catch {}
+      resolve(hit || null);
+    };
+    const to = setTimeout(() => finish(null), timeoutMs);
+    const filter = { urls: ['http://*/*', 'https://*/*'] };
+    const mediaRe = /\.(m3u8|mp4|webm|mkv|m4v)(\?|$|#)|\/master\.m3u8|\/playlist\.m3u8/i;
+    const onReq = (d, cb) => {
+      cb({ requestHeaders: d.requestHeaders });
+      if (done) return;
+      if (mediaRe.test(d.url) && !/favicon|analytics|doubleclick|googlesyndication/i.test(d.url)) {
+        finish({ url: d.url, headers: d.requestHeaders, isM3u8: /m3u8/i.test(d.url) });
+      }
+    };
+    const onHeaders = (d, cb) => {
+      cb({ responseHeaders: d.responseHeaders });
+      if (done) return;
+      const ct = String((d.responseHeaders && (d.responseHeaders['content-type'] || d.responseHeaders['Content-Type'])) || '').toLowerCase();
+      if (/mpegurl|^video\/(mp4|webm|x-matroska|quicktime)/i.test(ct)) {
+        finish({ url: d.url, headers: { Referer: url, 'User-Agent': UA }, isM3u8: /mpegurl/i.test(ct) });
+      }
+    };
+    ses.webRequest.onBeforeSendHeaders(filter, onReq);
+    ses.webRequest.onHeadersReceived(filter, onHeaders);
+    win.on('closed', () => {
+      try { ses.webRequest.onBeforeSendHeaders(filter, null); } catch {}
+      try { ses.webRequest.onHeadersReceived(filter, null); } catch {}
+    });
+    win.webContents.on('did-finish-load', async () => {
+      if (done) return;
+      try {
+        const src = await win.webContents.executeJavaScript(`(() => {
+          const v = document.querySelector('video');
+          if (v && v.currentSrc && /^https?:/i.test(v.currentSrc)) return v.currentSrc;
+          if (v && v.src && /^https?:/i.test(v.src)) return v.src;
+          const s = document.querySelector('video source, source');
+          if (s && s.src && /^https?:/i.test(s.src)) return s.src;
+          return null;
+        })()`);
+        if (src && !done) finish({ url: src, headers: { Referer: url, 'User-Agent': UA }, isM3u8: /\.m3u8/i.test(src) });
+      } catch {}
+    });
+    const ref = headers.Referer || headers.referer || undefined;
+    const ua = headers['User-Agent'] || headers['user-agent'] || UA;
+    win.loadURL(url, { httpReferrer: ref, userAgent: ua }).catch(() => finish(null));
   });
 }
 
@@ -493,6 +754,47 @@ const handlers = {
   'nuvio:add': nuvio.addRepo, 'nuvio:install': nuvio.install, 'nuvio:uninstall': nuvio.uninstall, 'nuvio:streams': nuvio.streams, 'nuvio:runOne': nuvio.runOne, 'nuvio:settings:get': nuvio.getSettings, 'nuvio:settings:set': nuvio.setSettings,
   'cs3:add': cs3.addRepo, 'cs3:install': cs3.install,
   'player:headers': (url, headers) => { try { streamHeaders.set(new URL(url).origin, headers || {}); } catch {} return true; },
+  'player:prepare': async (item) => {
+    const rawUrl = String((item && item.url) || '').trim();
+    if (!rawUrl || /^(blob:|data:|http:\/\/127\.0\.0\.1)/i.test(rawUrl)) {
+      return { url: rawUrl, isHls: !!(item && (item.isM3u8 || /\.m3u8(\?|$)/i.test(rawUrl))) };
+    }
+    let targetUrl = rawUrl;
+    let hdrs = cleanReqHeaders((item && (item.headers || (item.behaviorHints && item.behaviorHints.proxyHeaders && item.behaviorHints.proxyHeaders.request))) || {});
+    let isHls = !!(item && (item.isM3u8 || item.type === 'M3U8' || /\.m3u8(\?|$)/i.test(targetUrl)));
+    if (!Object.keys(hdrs).some(k => k.toLowerCase() === 'cookie')) {
+      const ck = await cookiesForUrl(targetUrl);
+      if (ck) hdrs['Cookie'] = ck;
+    }
+    try {
+      const { res, req, finalUrl } = await fetchUpstream(targetUrl, hdrs, 'bytes=0-2047');
+      targetUrl = finalUrl || targetUrl;
+      const ct = String(res.headers['content-type'] || '').toLowerCase();
+      const head = await new Promise((resolve) => {
+        const chunks = []; let total = 0;
+        const done = () => { try { req.destroy(); } catch {} resolve(Buffer.concat(chunks).toString('utf8', 0, 512)); };
+        res.on('data', c => { chunks.push(c); total += c.length; if (total >= 512) done(); });
+        res.on('end', done);
+        res.on('error', done);
+        setTimeout(done, 4500);
+      });
+      if (/text\/html/i.test(ct) && !/^\s*#EXTM3U/i.test(head)) {
+        const cap = await embedCapture(targetUrl, hdrs, 12000);
+        if (cap && cap.url) {
+          targetUrl = cap.url;
+          hdrs = cleanReqHeaders(cap.headers || hdrs);
+          isHls = !!(cap.isM3u8 || /\.m3u8(\?|$)/i.test(targetUrl));
+        }
+      } else if (/mpegurl/i.test(ct) || /^\s*#EXTM3U/i.test(head) || /\.m3u8(\?|$)/i.test(targetUrl)) {
+        isHls = true;
+      }
+    } catch {}
+    await ensureStreamProxy();
+    const tok = nodeCrypto.randomBytes(8).toString('hex');
+    proxySessions.set(tok, { headers: hdrs, ts: Date.now() });
+    if (proxySessions.size > 80) proxySessions.delete(proxySessions.keys().next().value);
+    return { url: `http://127.0.0.1:${proxyPort}/p?t=${tok}&u=${b64uEnc(targetUrl)}`, isHls, finalUrl: targetUrl };
+  },
   // Profiles: swap the active store file. A missing file = brand-new user.
   'profile:switch': async (pid) => { pid = pidOk(pid); try { save(); } catch {} activeProfile = pid; load(); if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} } save(); return store; },
   'profile:delete': (pid) => { pid = pidOk(pid); if (pid === 'default') return true; if (pid === activeProfile) { try { save(); } catch {} activeProfile = 'default'; load(); } try { fs.unlinkSync(storeFileFor(pid)); } catch {} return true; },
@@ -628,8 +930,13 @@ const handlers = {
     const t0 = Date.now();
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 9000);
     try {
-      let r = await fetch(url, { method: 'HEAD', headers: headers || {}, redirect: 'follow', signal: ctl.signal }).catch(() => null);
-      if (!r || !r.ok) r = await fetch(url, { headers: { ...(headers || {}), Range: 'bytes=0-1' }, redirect: 'follow', signal: ctl.signal });
+      const hdrs = cleanReqHeaders(headers);
+      if (!Object.keys(hdrs).some(k => k.toLowerCase() === 'cookie')) {
+        const ck = await cookiesForUrl(url);
+        if (ck) hdrs['Cookie'] = ck;
+      }
+      let r = await fetch(url, { method: 'HEAD', headers: hdrs, redirect: 'follow', signal: ctl.signal }).catch(() => null);
+      if (!r || !r.ok) r = await fetch(url, { headers: { ...hdrs, Range: 'bytes=0-1' }, redirect: 'follow', signal: ctl.signal });
       if (!r || !(r.ok || r.status === 206)) throw new Error('HTTP ' + (r && r.status));
       try { await r.arrayBuffer().catch(() => null); } catch {}
       return { ok: true, ms: Date.now() - t0 };
@@ -908,6 +1215,7 @@ app.whenReady().then(async () => {
   if (!store.addons.length) { try { await stremio.add('https://v3-cinemeta.strem.io'); } catch {} }
   for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, async (_, ...a) => { try { return { ok: true, data: await fn(...a) }; } catch (e) { if (!/no match|not found|No .* found|no streams/i.test(e.message || '')) logErr(`[${ch}]`, e.message); return { ok: false, error: e.message }; } });
   logInfo('Hikari started. TMDB keys available:', tmdbKeys().length);
+  try { app.userAgentFallback = UA; } catch {}
   setupHeaders();
   const isMac = process.platform === 'darwin';
   const win = new BrowserWindow({
@@ -933,7 +1241,7 @@ handlers['torrent:start'] = async (infoHash, fileIdx, trackers) => {
   return { url: file.streamURL, name: file.name };
 };
 handlers['torrent:stats'] = () => wt ? { down: wt.downloadSpeed, peers: wt.torrents.reduce((n, t) => n + t.numPeers, 0) } : null;
-app.on('before-quit', () => { flushCatCache(); try { wt && wt.destroy(); } catch {} });
+app.on('before-quit', () => { flushCatCache(); try { wt && wt.destroy(); } catch {} try { proxyServer && proxyServer.close(); } catch {} });
 
 // ---- CORS for media (enables audio processing + seek previews), mpv, filler, Discord RPC, watch party, CloudStream bridge ----
 const { spawn } = require('child_process'), os = require('os');
@@ -1110,7 +1418,7 @@ handlers['cs:details'] = async (provider, url) => {
 };
 handlers['cs:links'] = async (provider, data) => {
   const r = await csCall('links', { provider, data }, 120000), subs = (r.subs || []).map(s => ({ url: s.url, lang: s.lang || 'Sub' }));
-  return (r.links || []).map(l => ({ url: l.url, title: `${l.name || l.source || provider}${l.quality > 0 ? ' · ' + l.quality + 'p' : ''}`, source: 'CloudStream · ' + provider, headers: { ...(l.headers || {}), ...(l.referer ? { Referer: l.referer } : {}) }, subtitles: subs }));
+  return (r.links || []).map(l => ({ url: l.url, title: `${l.name || l.source || provider}${l.quality > 0 ? ' · ' + l.quality + 'p' : ''}`, source: 'CloudStream · ' + provider, headers: { ...(l.headers || {}), ...(l.referer ? { Referer: l.referer } : {}) }, subtitles: subs, isM3u8: !!(l.type === 'M3U8' || l.isM3u8 || /\.m3u8(\?|$)/i.test(l.url || '')), type: l.type || '' }));
 };
 const _csi = handlers['cs3:install'];
 handlers['cs3:install'] = async (repoUrl, name) => {
@@ -1162,7 +1470,23 @@ handlers['cs:reload'] = async () => {
 // user clicks 🌐 next to the provider. We open the provider site visibly, let them
 // solve, then inject the resulting cookies into the JVM CookieJar so the next
 // main/search passes. Works for every present and future provider.
-const cfSes = () => session.fromPartition('persist:cfverify');
+let cfSesReady = false;
+const cfSes = () => {
+  const ses = session.fromPartition('persist:cfverify');
+  if (!cfSesReady) {
+    cfSesReady = true;
+    try { ses.setUserAgent(UA); } catch {}
+    try {
+      ses.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (d, cb) => {
+        if (d.requestHeaders && d.requestHeaders['User-Agent'] && /Electron\//i.test(d.requestHeaders['User-Agent'])) {
+          d.requestHeaders['User-Agent'] = UA;
+        }
+        cb({ requestHeaders: d.requestHeaders });
+      });
+    } catch {}
+  }
+  return ses;
+};
 function cfMainUrlFor(name) {
   // Resolve the provider's SITE url, never a repo/.cs3 file url.
   // Installed names ("IdlixProvider") often differ from live names ("Idlix"),
@@ -1202,20 +1526,29 @@ function cfMainUrlFor(name) {
 }
 async function cfOpenVerifyWindow(url) {
   const ses = cfSes();
-  const win = new BrowserWindow({ show: true, width: 1280, height: 800, title: 'Cloudflare verification — solve, then close this window', webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false } });
+  const win = new BrowserWindow({ show: true, width: 1280, height: 800, title: 'Verify / Login — complete verification or login, then close this window', webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, sandbox: true } });
   try { win.setMenuBarVisibility(false); } catch {}
+  let lastUrl = url;
+  const trackUrl = (_, u) => { if (u && /^https?:/i.test(u)) lastUrl = u; };
+  try { win.webContents.on('did-navigate', trackUrl); win.webContents.on('did-redirect-navigation', trackUrl); } catch {}
   logInfo('CF verify window opened for ' + url + ' — solve the challenge, then close the window.');
   await win.loadURL(url, { userAgent: UA }).catch(e => logErr('CF verify load failed:', e.message));
   await new Promise((resolve) => { try { win.on('closed', resolve); } catch { resolve(); } });
   let cookies = [];
   try { cookies = await ses.cookies.get({}); } catch (e) { logErr('CF cookie read failed:', e.message); }
-  const rel = cookies.filter(c => { try { return url.includes(c.domain.replace(/^\./, '')) || c.domain.replace(/^\./, '').includes(new URL(url).hostname.replace(/^www\./, '')); } catch { return true; } });
+  const hosts = [];
+  for (const u of [url, lastUrl]) { try { hosts.push(new URL(u).hostname.replace(/^www\./, '').toLowerCase()); } catch {} }
+  const rel = cookies.filter(c => {
+    const cd = String(c.domain || '').replace(/^\./, '').toLowerCase();
+    if (!cd) return false;
+    return hosts.some(h => h === cd || h.endsWith('.' + cd) || cd.endsWith('.' + h));
+  });
   logInfo(`CF verify closed: ${cookies.length} cookies in session, ${rel.length} relevant. Injecting into engine…`);
-  // Inject relevant cookies (esp. cf_clearance) into the JVM so OkHttp passes.
+  // Inject relevant cookies (cf_clearance + site session/login cookies) into the JVM so OkHttp passes.
   let injected = 0;
   try {
     if (rel.length && csProc) {
-      const r = await csCall('setCookies', { url, cookies: rel.map(c => ({ name: c.name, value: c.value, domain: (c.domain || '').replace(/^\./, ''), path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly, hostOnly: !!c.hostOnly, expirationDate: c.expirationDate })) }, 30000);
+      const r = await csCall('setCookies', { url: lastUrl || url, cookies: rel.map(c => ({ name: c.name, value: c.value, domain: (c.domain || '').replace(/^\./, ''), path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly, hostOnly: !!c.hostOnly, expirationDate: c.expirationDate })) }, 30000);
       injected = (r && r.injected) || 0;
     }
   } catch (e) { logErr('CF cookie inject failed (engine may lack setCookies op — update cs-engine):', e.message); }
@@ -1520,7 +1853,7 @@ handlers['hk:streams'] = async (provider, mediaId, eid) => {
   const m = hkMedia.get(provider + '|' + mediaId) || { id: mediaId, title: '', type: 'UNKNOWN', genres: [], rawType: '' };
   const ep = eid && eid !== '__single__' ? hkEps.get(`${provider}|${mediaId}|${eid}`) : null;
   const res = await hkCall('streams', { provider, media: m, episode: ep || undefined });
-  return res.map(s => { const o = { title: s.name + (s.isMpd ? ' (DASH – use mpv)' : ''), source: 'Hikari · ' + provider, headers: s.headers, subtitles: s.subtitles };
+  return res.map(s => { const o = { title: s.name + (s.isMpd ? ' (DASH – use mpv)' : ''), source: 'Hikari · ' + provider, headers: s.headers, subtitles: s.subtitles, isM3u8: !!s.isM3u8, isMpd: !!s.isMpd };
     if (s.ytId) o.externalUrl = 'https://www.youtube.com/watch?v=' + s.ytId; else if (s.isTorrent || s.infoHash) { o.infoHash = s.infoHash; o.fileIdx = s.fileIdx; o.sources = (s.trackers || []).map(t => 'tracker:' + t); }
     else if (s.externalUrl) o.externalUrl = s.url; else o.url = s.url; return o; });
 };
