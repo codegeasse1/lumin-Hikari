@@ -1625,69 +1625,94 @@ function stopCurrentMedia() {
   if (hls) { try { hls.destroy(); } catch {} hls = null; }
   try { vid.removeAttribute('src'); vid.load(); } catch {}
 }
-function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
-  return new Promise(async (resolve, reject) => {
+async function tryPlayOnce(s, title, bg, gen, startPos, fuseMs) {
+  if (gen !== window.__playGen) throw new Error('superseded');
+  if (s.externalUrl) { api('open:external', s.externalUrl); return 'external'; }
+  let item = s;
+  if (item.infoHash && !item.url) {
+    ploadShow(bg, title, `Starting torrent (${esc(item.source || 'peer')})…`);
+    const r = await api('torrent:start', item.infoHash, item.fileIdx, (item.sources || []).filter(x => String(x).startsWith('tracker:')).map(x => String(x).slice(8)));
+    item = { ...item, url: r.url };
+  }
+  if (gen !== window.__playGen) throw new Error('superseded');
+  if (!item.url) throw new Error(item.infoHash ? 'Torrent has no playable file' : 'Stream has no playable URL');
+  stopCurrentMedia();
+  $('#player').hidden = false; $('#ptitle').textContent = title || '';
+  api('player:state', true).catch(() => {});
+  const hdr = item.headers || (item.behaviorHints && item.behaviorHints.proxyHeaders && item.behaviorHints.proxyHeaders.request);
+  await api('player:headers', item.url, hdr || null).catch(() => {});
+  if (gen !== window.__playGen) throw new Error('superseded');
+  setupSubs(item, (window.__playerCtx && window.__playerCtx.gen === gen && window.__playerCtx.servers) || [item], gen).catch(() => {});
+
+  const loadAttempt = (playUrl, asHls, ms) => new Promise((resolve, reject) => {
     if (gen !== window.__playGen) return reject(new Error('superseded'));
-    try {
-      if (s.externalUrl) { api('open:external', s.externalUrl); return resolve('external'); }
-      let item = s;
-      if (item.infoHash && !item.url) {
-        ploadShow(bg, title, `Starting torrent (${esc(item.source || 'peer')})…`);
-        try {
-          const r = await api('torrent:start', item.infoHash, item.fileIdx, (item.sources || []).filter(x => String(x).startsWith('tracker:')).map(x => String(x).slice(8)));
-          item = { ...item, url: r.url };
-        } catch (e) { return reject(e); }
-      }
-      if (gen !== window.__playGen) return reject(new Error('superseded'));
-      if (!item.url) return reject(new Error(item.infoHash ? 'Torrent has no playable file' : 'Stream has no playable URL'));
-      // Stop any previously playing media BEFORE loading/preparing the new server so old audio/video never bleeds through.
-      stopCurrentMedia();
-      $('#player').hidden = false; $('#ptitle').textContent = title || '';
-      api('player:state', true).catch(() => {});
-      ploadShow(bg, title, `Extracting ${item.source || 'server'}…`);
-      const hdr = item.headers || (item.behaviorHints && item.behaviorHints.proxyHeaders && item.behaviorHints.proxyHeaders.request);
-      if (hdr) await api('player:headers', item.url, hdr).catch(() => {});
-      const prep = await api('player:prepare', { url: item.url, headers: hdr, behaviorHints: item.behaviorHints, isM3u8: !!item.isM3u8, type: item.type }).catch(() => null);
-      if (gen !== window.__playGen) return reject(new Error('superseded'));
-      const playUrl = (prep && prep.url) || item.url;
-      const isHls = prep ? !!prep.isHls : (!!item.isM3u8 || /\.m3u8|m3u8/i.test(playUrl));
-      const my = gen;
-      let to = null;
-      const cleanup = (destroyOnFail) => {
-        if (to) { clearTimeout(to); to = null; }
-        vid.removeEventListener('playing', ok);
-        vid.removeEventListener('error', onErr);
-        if (hls) { try { hls.off(Hls.Events.ERROR, onHlsErr); } catch {} }
-        if (destroyOnFail) stopCurrentMedia();
-      };
-      const fail = (e) => { if (my !== window.__playGen) return; try { cleanup(true); } catch {} reject(e || new Error('unplayable')); };
-      const ok = () => { if (my !== window.__playGen) return; cleanup(false); resolve(true); };
-      const onErr = () => fail(new Error('Playback error — trying next server'));
-      const onHlsErr = (_, d) => { if (d && d.fatal) fail(new Error('Playback error: ' + d.details)); };
-      ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
-      // Start subtitles in parallel so slow subtitle downloads never stall playback or eat the server timeout.
-      setupSubs(item, (window.__playerCtx && window.__playerCtx.gen === gen && window.__playerCtx.servers) || [item], gen).catch(() => {});
-      to = setTimeout(() => fail(new Error('Timed out — trying next server')), fuseMs || 22000);
-      vid.addEventListener('playing', ok, { once: true });
-      vid.addEventListener('error', onErr, { once: true });
-      if (startPos > 5) {
-        const seekStart = () => { if (my === window.__playGen) { try { vid.currentTime = startPos; } catch {} } };
-        vid.addEventListener('loadedmetadata', seekStart, { once: true });
-      }
-      if (isHls && typeof Hls !== 'undefined' && Hls.isSupported()) {
-        hls = new Hls({ maxLogLevel: 60, manifestLoadingTimeOut: 20000, levelLoadingTimeOut: 20000, fragLoadingTimeOut: 25000, manifestLoadingMaxRetry: 2, levelLoadingMaxRetry: 2, fragLoadingMaxRetry: 3 });
-        hls.on(Hls.Events.ERROR, onHlsErr);
-        try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {}
-        try { hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setTimeout(syncAudBtn, 400)); } catch {}
-        hls.loadSource(playUrl); hls.attachMedia(vid);
-      } else {
-        try { vid.src = playUrl; } catch (e) { return fail(e); }
-      }
-      setupQualMenu();
-      try { await vid.play(); } catch (e) { /* autoplay fenced; 'playing' will still fire on user press */ }
-      if (startPos > 5 && vid.readyState >= 1) { try { vid.currentTime = startPos; } catch {} }
-    } catch (e) { reject(e); }
+    stopCurrentMedia();
+    const my = gen;
+    let to = null;
+    const seekStart = () => { if (my === window.__playGen) { try { vid.currentTime = startPos; } catch {} } };
+    const cleanup = (destroyOnFail) => {
+      if (to) { clearTimeout(to); to = null; }
+      vid.removeEventListener('playing', ok);
+      vid.removeEventListener('error', onErr);
+      vid.removeEventListener('loadedmetadata', seekStart);
+      if (hls) { try { hls.off(Hls.Events.ERROR, onHlsErr); } catch {} }
+      if (destroyOnFail) stopCurrentMedia();
+    };
+    const fail = (e) => { if (my !== window.__playGen) return reject(new Error('superseded')); try { cleanup(true); } catch {} reject(e || new Error('unplayable')); };
+    const ok = () => { if (my !== window.__playGen) return; cleanup(false); resolve(true); };
+    const onErr = () => fail(new Error('Playback error — trying next server'));
+    const onHlsErr = (_, d) => { if (d && d.fatal) fail(new Error('Playback error: ' + d.details)); };
+    to = setTimeout(() => fail(new Error('Timed out — trying next server')), ms);
+    vid.addEventListener('playing', ok, { once: true });
+    vid.addEventListener('error', onErr, { once: true });
+    if (startPos > 5) vid.addEventListener('loadedmetadata', seekStart, { once: true });
+    if (asHls && typeof Hls !== 'undefined' && Hls.isSupported()) {
+      hls = new Hls({ maxLogLevel: 60, manifestLoadingTimeOut: 20000, levelLoadingTimeOut: 20000, fragLoadingTimeOut: 25000, manifestLoadingMaxRetry: 2, levelLoadingMaxRetry: 2, fragLoadingMaxRetry: 3 });
+      hls.on(Hls.Events.ERROR, onHlsErr);
+      try { hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setTimeout(refreshSubSelect, 400)); } catch {}
+      try { hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setTimeout(syncAudBtn, 400)); } catch {}
+      hls.loadSource(playUrl); hls.attachMedia(vid);
+    } else {
+      try { vid.src = playUrl; } catch (e) { return fail(e); }
+    }
+    setupQualMenu();
+    vid.play().catch(() => {});
+    if (startPos > 5 && vid.readyState >= 1) { try { vid.currentTime = startPos; } catch {} }
   });
+
+  const isLocal = /^http:\/\/127\.0\.0\.1/i.test(item.url);
+  const looksDirect = isLocal || /\.(m3u8|mp4|webm|mkv|m4v)(\?|$|#)/i.test(item.url);
+  const isHlsGuess = !!(item.isM3u8 || item.type === 'M3U8' || /\.m3u8|m3u8/i.test(item.url));
+  let lastErr = null;
+
+  if (looksDirect) {
+    ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
+    try {
+      return await loadAttempt(item.url, isHlsGuess, Math.min(fuseMs || 18000, 14000));
+    } catch (e) {
+      if (gen !== window.__playGen || e.message === 'superseded') throw new Error('superseded');
+      lastErr = e;
+      if (isLocal) throw e;
+    }
+  }
+
+  // Fallback / extraction stage: sniff real Content-Type/#EXTM3U, decompress, rewrite HLS + headers, or capture HTML embed.
+  ploadShow(bg, title, `Extracting ${item.source || 'server'}…`);
+  const prep = await api('player:prepare', { url: item.url, headers: hdr, behaviorHints: item.behaviorHints, isM3u8: !!item.isM3u8, type: item.type }).catch(() => null);
+  if (gen !== window.__playGen) throw new Error('superseded');
+  if (prep && prep.url) {
+    ploadShow(bg, title, `Trying ${item.source || 'server'}…`);
+    try {
+      return await loadAttempt(prep.url, !!prep.isHls, fuseMs || 22000);
+    } catch (e) {
+      if (gen !== window.__playGen || e.message === 'superseded') throw new Error('superseded');
+      lastErr = e;
+      if (prep.isHls && /manifestParsingError|manifestIncompatibleCodecs/i.test(e.message || '')) {
+        try { return await loadAttempt(prep.url, false, 10000); } catch (e2) { lastErr = e2; }
+      }
+    }
+  }
+  throw lastErr || new Error('Playback error — trying next server');
 }
 // Play from a server list.
 // A tap (genOpt == null: servers-page row, drawer pick) plays THAT server FIRST —

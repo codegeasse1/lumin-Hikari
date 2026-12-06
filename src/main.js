@@ -476,14 +476,34 @@ const cs3 = {
 
 // ---- Player header injection + Universal Local Stream Proxy (redirects, headers, cookies, disguised HLS, embed extraction) ----
 const streamHeaders = new Map();
+let activeStreamHeaders = null;
 function setupHeaders() {
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (d, cb) => {
-    try { const h = streamHeaders.get(new URL(d.url).origin); if (h) Object.assign(d.requestHeaders, h); } catch {}
+    try {
+      const origin = new URL(d.url).origin;
+      const h = streamHeaders.get(origin) || (playerOpen && !/^127\.0\.0\.1$/.test(new URL(d.url).hostname) ? activeStreamHeaders : null);
+      if (h) Object.assign(d.requestHeaders, h);
+      const orig = d.requestHeaders.Origin || d.requestHeaders.origin;
+      if (orig && /^(file:\/\/|null)$/i.test(orig)) {
+        const ref = (h && (h.Referer || h.referer)) || d.requestHeaders.Referer || d.requestHeaders.referer;
+        delete d.requestHeaders.Origin; delete d.requestHeaders.origin;
+        if (ref) { try { d.requestHeaders.Origin = new URL(ref).origin; } catch {} }
+      }
+    } catch {}
     cb({ requestHeaders: d.requestHeaders });
   });
 }
 
-const nodeHttp = require('http'), nodeHttps = require('https');
+const nodeHttp = require('http'), nodeHttps = require('https'), nodeZlib = require('zlib');
+function decodeCompressed(buf, enc) {
+  const e = String(enc || '').toLowerCase();
+  try {
+    if (e.includes('gzip')) return nodeZlib.gunzipSync(buf);
+    if (e.includes('br')) return nodeZlib.brotliDecompressSync(buf);
+    if (e.includes('deflate')) return nodeZlib.inflateSync(buf);
+  } catch {}
+  return buf;
+}
 const insecureHttpsAgent = new nodeHttps.Agent({ rejectUnauthorized: false, keepAlive: true });
 const insecureHttpAgent = new nodeHttp.Agent({ keepAlive: true });
 const proxySessions = new Map();
@@ -614,8 +634,10 @@ async function ensureStreamProxy() {
         return clientRes.end();
       }
       const ct = String(upRes.headers['content-type'] || '').toLowerCase();
-      const looksM3u8 = /mpegurl|m3u8/i.test(ct) || /\.m3u8(\?|$)/i.test(finalUrl);
-      const peekFirst = !looksM3u8 && (upRes.statusCode === 200 || upRes.statusCode === 206) && (!ct || /text|octet|plain|unknown|json|css|javascript/i.test(ct));
+      const ce = String(upRes.headers['content-encoding'] || '').toLowerCase();
+      const upOk = upRes.statusCode >= 200 && upRes.statusCode < 300;
+      const looksM3u8 = upOk && (/mpegurl|m3u8/i.test(ct) || /\.m3u8(\?|$)/i.test(finalUrl));
+      const peekFirst = upOk && !looksM3u8 && (!ct || /text|octet|plain|unknown|json|css|javascript/i.test(ct));
       if (looksM3u8 || peekFirst) {
         const chunks = [];
         let total = 0, decidedStream = false;
@@ -624,7 +646,7 @@ async function ensureStreamProxy() {
           upRes.removeAllListeners('data');
           upRes.removeAllListeners('end');
           const outHdr = { ...cors };
-          for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+          for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'content-encoding']) {
             if (upRes.headers[k] != null) outHdr[k] = upRes.headers[k];
           }
           clientRes.writeHead(upRes.statusCode || 200, outHdr);
@@ -634,7 +656,7 @@ async function ensureStreamProxy() {
         upRes.on('data', (chunk) => {
           if (aborted || decidedStream) return;
           chunks.push(chunk); total += chunk.length;
-          if (peekFirst && total >= 64) {
+          if (peekFirst && !ce && total >= 64) {
             const head = Buffer.concat(chunks).toString('utf8', 0, 64).replace(/^\uFEFF/, '');
             if (!/^\s*#EXTM3U/i.test(head)) {
               upRes.pause();
@@ -655,18 +677,22 @@ async function ensureStreamProxy() {
         });
         upRes.on('end', () => {
           if (aborted || decidedStream) return;
-          const raw = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
-          if (looksM3u8 || /^\s*#EXTM3U/i.test(raw)) {
+          const rawBuf = Buffer.concat(chunks);
+          const decoded = decodeCompressed(rawBuf, ce);
+          const raw = decoded.toString('utf8').replace(/^\uFEFF/, '');
+          if (upOk && /^\s*#EXTM3U/i.test(raw)) {
             const rewritten = rewriteM3u8(raw, finalUrl, tok);
             clientRes.writeHead(200, { ...cors, 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
             clientRes.end(rewritten);
           } else {
             const outHdr = { ...cors };
-            for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+            for (const k of ['content-type', 'content-range', 'accept-ranges']) {
               if (upRes.headers[k] != null) outHdr[k] = upRes.headers[k];
             }
+            outHdr['content-length'] = rawBuf.length;
+            if (ce) outHdr['content-encoding'] = upRes.headers['content-encoding'];
             clientRes.writeHead(upRes.statusCode || 200, outHdr);
-            clientRes.end(Buffer.from(raw, 'utf8'));
+            clientRes.end(rawBuf);
           }
         });
         upRes.on('error', () => { if (!clientRes.headersSent) { clientRes.writeHead(502, cors); clientRes.end(); } });
@@ -753,7 +779,15 @@ const handlers = {
   'hikari:add': hikari.add, 'hikari:search': hikari.search, 'hikari:episodes': hikari.episodes, 'hikari:streams': hikari.streams,
   'nuvio:add': nuvio.addRepo, 'nuvio:install': nuvio.install, 'nuvio:uninstall': nuvio.uninstall, 'nuvio:streams': nuvio.streams, 'nuvio:runOne': nuvio.runOne, 'nuvio:settings:get': nuvio.getSettings, 'nuvio:settings:set': nuvio.setSettings,
   'cs3:add': cs3.addRepo, 'cs3:install': cs3.install,
-  'player:headers': (url, headers) => { try { streamHeaders.set(new URL(url).origin, headers || {}); } catch {} return true; },
+  'player:headers': (url, headers) => {
+    try {
+      if (!url) { activeStreamHeaders = null; return true; }
+      const cleaned = headers && Object.keys(headers).length ? cleanReqHeaders(headers) : null;
+      if (cleaned) { streamHeaders.set(new URL(url).origin, cleaned); activeStreamHeaders = cleaned; }
+      else activeStreamHeaders = null;
+    } catch {}
+    return true;
+  },
   'player:prepare': async (item) => {
     const rawUrl = String((item && item.url) || '').trim();
     if (!rawUrl || /^(blob:|data:|http:\/\/127\.0\.0\.1)/i.test(rawUrl)) {
@@ -767,13 +801,18 @@ const handlers = {
       if (ck) hdrs['Cookie'] = ck;
     }
     try {
-      const { res, req, finalUrl } = await fetchUpstream(targetUrl, hdrs, 'bytes=0-2047');
+      const { res, req, finalUrl } = await fetchUpstream(targetUrl, hdrs, null, 8, 'GET');
       targetUrl = finalUrl || targetUrl;
       const ct = String(res.headers['content-type'] || '').toLowerCase();
+      const ce = String(res.headers['content-encoding'] || '').toLowerCase();
       const head = await new Promise((resolve) => {
         const chunks = []; let total = 0;
-        const done = () => { try { req.destroy(); } catch {} resolve(Buffer.concat(chunks).toString('utf8', 0, 512)); };
-        res.on('data', c => { chunks.push(c); total += c.length; if (total >= 512) done(); });
+        const done = () => {
+          try { req.destroy(); } catch {}
+          const rawBuf = Buffer.concat(chunks);
+          resolve(decodeCompressed(rawBuf, ce).toString('utf8', 0, 512).replace(/^\uFEFF/, ''));
+        };
+        res.on('data', c => { chunks.push(c); total += c.length; if (total >= 2048) done(); });
         res.on('end', done);
         res.on('error', done);
         setTimeout(done, 4500);
@@ -785,8 +824,10 @@ const handlers = {
           hdrs = cleanReqHeaders(cap.headers || hdrs);
           isHls = !!(cap.isM3u8 || /\.m3u8(\?|$)/i.test(targetUrl));
         }
-      } else if (/mpegurl/i.test(ct) || /^\s*#EXTM3U/i.test(head) || /\.m3u8(\?|$)/i.test(targetUrl)) {
+      } else if (/^\s*#EXTM3U/i.test(head) || /mpegurl/i.test(ct)) {
         isHls = true;
+      } else if (/^video\//i.test(ct)) {
+        isHls = false;
       }
     } catch {}
     await ensureStreamProxy();
@@ -949,7 +990,7 @@ const handlers = {
 
 let playerOpen = false;
 Object.assign(handlers, {
-  'player:state': (open) => { playerOpen = !!open; return true; },
+  'player:state': (open) => { playerOpen = !!open; if (!playerOpen) activeStreamHeaders = null; return true; },
   'tmdb:find': async (q, type, year) => {
     const key = tmdbKey(), kind = type === 'movie' ? 'movie' : 'tv';
     const j = await getJson(`https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(q)}${year ? `&year=${encodeURIComponent(year)}` : ''}`);
